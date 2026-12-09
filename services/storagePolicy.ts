@@ -193,7 +193,6 @@ const OPEN_DATA_INDEX_MAX_ENTRIES = 500;
 const OPEN_DATA_INDEX_MAX_BYTES = 1_500_000;
 const EVIDENCE_RECOVERY_CACHE_MAX_BYTES = 1_000_000;
 const DALLAS_SCHEMA_CACHE_MAX_ENTRIES = 30;
-const RAW_SYNTHESIS_MAX_CHARS = 200000;
 
 const SETTINGS_METADATA_STORAGE_KEY = "overseer_settings_metadata_v1";
 const UI_PREFERENCES_STORAGE_KEY = "overseer_ui_preferences_v1";
@@ -1080,8 +1079,7 @@ export const writeSloHistoryRaw = (value: unknown) => {
 };
 
 export const writeRawSynthesisDebug = (provider: "openai" | "gemini", attempt: "initial" | "retry", raw: string) => {
-  const truncated = raw.length > RAW_SYNTHESIS_MAX_CHARS ? `${raw.slice(0, RAW_SYNTHESIS_MAX_CHARS)}\n...[truncated]` : raw;
-  writeRaw("memory", `${SYNTHESIS_RAW_PREFIX}_${provider}_${attempt}`, truncated);
+  writeRaw("memory", `${SYNTHESIS_RAW_PREFIX}_${provider}_${attempt}`, raw);
 };
 
 export const readLogModelsPreference = () => readRaw("local", LOG_MODELS_STORAGE_KEY) === "true";

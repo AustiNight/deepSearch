@@ -93,7 +93,7 @@
     }
   },
   "stable_topic_openai": {
-    "model": "gpt-4.1-mini",
+    "model": "gpt-6-luna",
     "response": {
       "output": [
         {

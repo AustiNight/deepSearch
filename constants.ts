@@ -1,7 +1,7 @@
 export const GEMINI_MODEL_FAST = 'gemini-3-flash-preview';
 export const GEMINI_MODEL_REASONING = 'gemini-3-flash-preview'; // Using Flash for speed/cost in demo, Pro recommended for prod
-export const OPENAI_MODEL_FAST = 'gpt-4.1-mini';
-export const OPENAI_MODEL_REASONING = 'gpt-4.1';
+export const OPENAI_MODEL_FAST = 'gpt-6-luna';
+export const OPENAI_MODEL_REASONING = 'gpt-6.2-sol';
 export const MODEL_OVERRIDE_STORAGE_KEY = 'overseer_model_overrides';
 export const SETTINGS_UPDATED_AT_KEY = 'overseer_settings_updated_at';
 export const SETTINGS_UPDATED_BY_KEY = 'overseer_settings_updated_by';

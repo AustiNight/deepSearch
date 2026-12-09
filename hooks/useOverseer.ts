@@ -4610,9 +4610,8 @@ export const useOverseer = () => {
         if (parsed.report) {
           reportFromRaw = parsed.report;
         } else if (!looksLikeJsonText(rawText)) {
-          const maxRawChars = 50000;
           const rawClean = dedupeParagraphs(rawText);
-          const rawForReport = rawClean.length > maxRawChars ? `${rawClean.slice(0, maxRawChars)}\n...[truncated]` : rawClean;
+          const rawForReport = rawClean;
           reportFromRaw = {
             title: baseReport?.title || `Deep Dive: ${topic}`,
             summary: "Synthesis returned unstructured output. See report sections.",

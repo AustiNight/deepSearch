@@ -183,11 +183,11 @@ const isModelNameValid = (value: string) => MODEL_NAME_PATTERN.test(value.trim()
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const OPENAI_MODEL_SUGGESTIONS = [
-  'gpt-5-codex',
-  'gpt-4.1',
-  'gpt-4.1-mini',
-  'gpt-4o',
-  'gpt-4o-mini'
+  'gpt-6.2-sol',
+  'gpt-6.1-terra',
+  'gpt-6-luna',
+  'gpt-5.5',
+  'gpt-5.4-mini'
 ];
 
 const MODEL_ROLE_CONFIG: Array<{ role: ModelRole; label: string; help: string }> = [
@@ -1359,7 +1359,7 @@ const App: React.FC = () => {
                         value={bulkModelValue}
                         onChange={(e) => setBulkModelValue(e.target.value)}
                         list="openai-model-suggestions"
-                        placeholder="gpt-5-codex"
+                        placeholder="gpt-6.2-sol"
                         className="flex-1 bg-black border border-gray-700 rounded p-2 text-xs focus:border-cyber-green outline-none transition-colors font-mono text-cyber-green"
                       />
                       <button
@@ -1373,7 +1373,7 @@ const App: React.FC = () => {
                       Leave fields blank to use defaults from `OPENAI_MODEL_FAST/REASONING`.
                     </p>
                     <p className="text-[10px] text-gray-500 mt-1">
-                      Example: set `gpt-4.1-mini` for all roles to reduce cost on quick scans.
+                      Example: set `gpt-6-luna` for all roles to reduce cost on quick scans.
                     </p>
                   </div>
                   <datalist id="openai-model-suggestions">

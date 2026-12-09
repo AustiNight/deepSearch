@@ -126,7 +126,8 @@ const logSourceDiagnostics = (
 
 const supportsJsonSchema = (model: string) => {
   const normalized = model.toLowerCase();
-  return normalized.startsWith("gpt-4o") || normalized.startsWith("gpt-4.1");
+  // json_schema structured output is supported by the gpt-4o/4.1 and all gpt-5/gpt-6 families.
+  return /^gpt-(4o|4\.1|5|6)/.test(normalized);
 };
 
 const WEB_SEARCH_TOOL_PRIMARY = "web_search_preview";
@@ -138,8 +139,7 @@ const toSafeErrorMessage = (error: unknown) => {
   const scrubbed = raw
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [redacted]")
     .replace(/sk-[A-Za-z0-9_-]+/g, "[redacted]");
-  if (scrubbed.length <= 320) return scrubbed;
-  return `${scrubbed.slice(0, 317)}...`;
+  return scrubbed;
 };
 
 const shouldRetryWithLegacyWebSearch = (message: string) => {
@@ -188,7 +188,7 @@ export const classifyResearchVertical = async (input: {
   const hints = Array.isArray(input.hintVerticalIds) && input.hintVerticalIds.length > 0
     ? input.hintVerticalIds.join(", ")
     : "none";
-  const contextSnippet = input.contextText ? input.contextText.substring(0, 6000) : "";
+  const contextSnippet = input.contextText || "";
 
   const prompt = `
     Topic: "${input.topic}"
@@ -230,7 +230,7 @@ export const extractResearchMethods = async (
   const formatRagHits = (hits: Array<{ id: string; text: string; doc_id?: string }>) => {
     if (!hits || hits.length === 0) return "none";
     return hits
-      .map((hit) => `- [${hit.id}${hit.doc_id ? `|${hit.doc_id}` : ""}] ${hit.text.substring(0, 600)}`)
+      .map((hit) => `- [${hit.id}${hit.doc_id ? `|${hit.doc_id}` : ""}] ${hit.text}`)
       .join("\n");
   };
   const [discoveryRag, sodaRag] = await Promise.all([
@@ -260,7 +260,7 @@ export const extractResearchMethods = async (
     ${formatRagHits(sodaRag)}
 
     SOURCE TEXT:
-    ${sourceText.substring(0, 8000)}
+    ${sourceText}
 
     Extract multiple distinct research methods and concrete search queries that would help research the topic.
     Use the context to avoid duplicating existing tactic templates and to cover blueprint fields.
@@ -306,7 +306,7 @@ export const proposeTaxonomyGrowth = async (input: {
     ${summaryLines}
 
     Findings Snippet:
-    ${input.findingsText.substring(0, 8000)}
+    ${input.findingsText}
 
     Propose taxonomy growth for future research. Focus on NEW search query templates (tactics) that are not already in the taxonomy.
     Use placeholders like {topic}, {name}, {company}, {companyDomain}, {product}, {brandDomain}, {city}, {cityExpanded}, {cityMetro}, {county}, {countyPrimary}, {countyMetro}, {countyRegion}, {countyExpanded}, {state}, {address}, {propertyAuthorityPrimary}, {propertyAuthoritySecondary}, {year}, {event}, {concept}, {title}, {condition}, {drug}, {law}, {statuteCitation}, {billName}.
@@ -349,7 +349,7 @@ export const validateReport = async (
     Validation strictness: ${validationStrictness}
 
     Report JSON:
-    ${JSON.stringify(report).substring(0, 20000)}
+    ${JSON.stringify(report)}
 
     You are an independent reviewer. Verify that claims include inline citations from report-backed public sources.
     ${strictnessDirective}
@@ -406,7 +406,7 @@ export const generateSectorAnalysis = async (
   const formatRagHits = (hits: Array<{ id: string; text: string; doc_id?: string }>) => {
     if (!hits || hits.length === 0) return "none";
     return hits
-      .map((hit) => `- [${hit.id}${hit.doc_id ? `|${hit.doc_id}` : ""}] ${hit.text.substring(0, 600)}`)
+      .map((hit) => `- [${hit.id}${hit.doc_id ? `|${hit.doc_id}` : ""}] ${hit.text}`)
       .join("\n");
   };
   const [discoveryRag, sodaRag] = await Promise.all([
@@ -589,7 +589,7 @@ export const performDeepResearch = async (
   // Step 2: Analyze & Generate Drill-Down Queries
   logCallback("Analyzing L1 data for gaps. Generating verification queries...");
   const drillDownPrompt = `
-    Source Material: "${level1.text.substring(0, 5000)}"
+    Source Material: "${level1.text}"
 
     You are ${agentName}. Your focus is ${focus}.
     Analyze the search results above.
@@ -654,7 +654,7 @@ export const critiqueAndFindGaps = async (
     Current Date: ${currentDate}
     Research Context (taxonomy + blueprint):
     ${contextText || "none"}
-    Current Findings Summary: ${currentFindings.substring(0, 15000)}...
+    Current Findings Summary: ${currentFindings}...
 
     You are the "Red Team" Critic.
 
@@ -755,7 +755,7 @@ export const synthesizeGrandReport = async (
     ${strict ? "Return ONLY a valid JSON object. Do not include markdown, code fences, or extra text." : "Return JSON."}
   `;
 
-  const initialPrompt = buildPrompt(combinedText.substring(0, 100000), false);
+  const initialPrompt = buildPrompt(combinedText, false);
   const initial = await jsonRequestWithRaw(model, initialPrompt, options);
   const initialParsed = initial.parsed.data;
   if (initialParsed && isValidReportData(initialParsed) && initialParsed.sections.length > 0) {
@@ -764,7 +764,7 @@ export const synthesizeGrandReport = async (
   if (initial.raw && allowRawStorage) storeRawSynthesis(initial.raw, "initial");
   const initialFallback = initialParsed ? coerceReportData(initialParsed, topic) : null;
 
-  const retryPrompt = buildPrompt(combinedText.substring(0, 40000), true);
+  const retryPrompt = buildPrompt(combinedText, true);
   const retry = await jsonRequestWithRaw(model, retryPrompt, options);
   const retryParsed = retry.parsed.data;
   if (retryParsed && isValidReportData(retryParsed) && retryParsed.sections.length > 0) {

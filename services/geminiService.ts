@@ -75,7 +75,7 @@ export const classifyResearchVertical = async (input: {
   const hints = Array.isArray(input.hintVerticalIds) && input.hintVerticalIds.length > 0
     ? input.hintVerticalIds.join(", ")
     : "none";
-  const contextSnippet = input.contextText ? input.contextText.substring(0, 6000) : "";
+  const contextSnippet = input.contextText || "";
 
   const prompt = `
     Topic: "${input.topic}"
@@ -141,7 +141,7 @@ export const extractResearchMethods = async (
   const formatRagHits = (hits: Array<{ id: string; text: string; doc_id?: string }>) => {
     if (!hits || hits.length === 0) return "none";
     return hits
-      .map((hit) => `- [${hit.id}${hit.doc_id ? `|${hit.doc_id}` : ""}] ${hit.text.substring(0, 600)}`)
+      .map((hit) => `- [${hit.id}${hit.doc_id ? `|${hit.doc_id}` : ""}] ${hit.text}`)
       .join("\n");
   };
   const [discoveryRag, sodaRag] = await Promise.all([
@@ -171,7 +171,7 @@ export const extractResearchMethods = async (
     ${formatRagHits(sodaRag)}
 
     SOURCE TEXT:
-    ${sourceText.substring(0, 8000)}
+    ${sourceText}
 
     Extract multiple distinct research methods and concrete search queries that would help research the topic.
     Use the context to avoid duplicating existing tactic templates and to cover blueprint fields.
@@ -242,7 +242,7 @@ export const proposeTaxonomyGrowth = async (input: {
     ${summaryLines}
 
     Findings Snippet:
-    ${input.findingsText.substring(0, 8000)}
+    ${input.findingsText}
 
     Propose taxonomy growth for future research. Focus on NEW search query templates (tactics) that are not already in the taxonomy.
     Use placeholders like {topic}, {name}, {company}, {companyDomain}, {product}, {brandDomain}, {city}, {cityExpanded}, {cityMetro}, {county}, {countyPrimary}, {countyMetro}, {countyRegion}, {countyExpanded}, {state}, {address}, {propertyAuthorityPrimary}, {propertyAuthoritySecondary}, {year}, {event}, {concept}, {title}, {condition}, {drug}, {law}, {statuteCitation}, {billName}.
@@ -363,7 +363,7 @@ export const validateReport = async (
     Validation strictness: ${validationStrictness}
 
     Report JSON:
-    ${JSON.stringify(report).substring(0, 20000)}
+    ${JSON.stringify(report)}
 
     You are an independent reviewer. Verify that claims include inline citations from report-backed public sources.
     ${strictnessDirective}
@@ -429,7 +429,7 @@ export const generateSectorAnalysis = async (
   const formatRagHits = (hits: Array<{ id: string; text: string; doc_id?: string }>) => {
     if (!hits || hits.length === 0) return "none";
     return hits
-      .map((hit) => `- [${hit.id}${hit.doc_id ? `|${hit.doc_id}` : ""}] ${hit.text.substring(0, 600)}`)
+      .map((hit) => `- [${hit.id}${hit.doc_id ? `|${hit.doc_id}` : ""}] ${hit.text}`)
       .join("\n");
   };
   const [discoveryRag, sodaRag] = await Promise.all([
@@ -625,7 +625,7 @@ export const performDeepResearch = async (
     // Step 2: Analyze & Generate Drill-Down Queries
     logCallback("Analyzing L1 data for gaps. Generating verification queries...");
     const drillDownPrompt = `
-        Source Material: "${level1.text.substring(0, 5000)}"
+        Source Material: "${level1.text}"
         
         You are ${agentName}. Your focus is ${focus}.
         Analyze the search results above.
@@ -700,7 +700,7 @@ export const critiqueAndFindGaps = async (
     Current Date: ${currentDate}
     Research Context (taxonomy + blueprint):
     ${contextText || "none"}
-    Current Findings Summary: ${currentFindings.substring(0, 15000)}...
+    Current Findings Summary: ${currentFindings}...
 
     You are the "Red Team" Critic.
     
@@ -873,13 +873,13 @@ export const synthesizeGrandReport = async (
     return response.text || "";
   };
 
-  const initialPrompt = buildPrompt(combinedText.substring(0, 100000), false);
+  const initialPrompt = buildPrompt(combinedText, false);
   const initialRaw = await request(initialPrompt);
   const initialParsed = tryParseJsonFromText(initialRaw);
   if (initialParsed.data) return coerceReportData(initialParsed.data, topic);
   if (allowRawStorage) storeRawSynthesis(initialRaw, "initial");
 
-  const retryPrompt = buildPrompt(combinedText.substring(0, 40000), true);
+  const retryPrompt = buildPrompt(combinedText, true);
   const retryRaw = await request(retryPrompt);
   const retryParsed = tryParseJsonFromText(retryRaw);
   if (retryParsed.data) return coerceReportData(retryParsed.data, topic);
