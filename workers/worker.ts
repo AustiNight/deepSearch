@@ -1,5 +1,5 @@
 import { GoogleGenAI } from "@google/genai";
-import { buildAllowlistMetadata, hashEntries, hashValue, stripSettingsForKv } from "./kvPolicy";
+import { hashValue, stripSettingsForKv } from "./kvPolicy";
 import { installLogRedactionGuard, redactSensitiveValue } from "../services/redaction";
 import { getSocrataRagChunksById, querySocrataRag } from "./socrataRagIndex";
 
@@ -13,13 +13,7 @@ export interface Env {
   OPENAI_API_KEY: string;
   GEMINI_API_KEY: string;
   ALLOWED_ORIGINS?: string;
-  ACCESS_ALLOWLIST_KV: KVNamespace;
   SETTINGS_KV: KVNamespace;
-  ALLOWLIST_ADMIN_EMAILS?: string;
-  CF_API_TOKEN?: string;
-  CF_ACCOUNT_ID?: string;
-  CF_ACCESS_APP_ID?: string;
-  CF_ACCESS_POLICY_ID?: string;
 }
 
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) => {
@@ -32,13 +26,9 @@ const json = (body: unknown, status = 200, headers: Record<string, string> = {})
   });
 };
 
-const ACCESS_ALLOWLIST_KEY = "access_allowlist";
 const SETTINGS_KEY_PREFIX = "user_settings:";
 const SHARED_SETTINGS_KEY = "shared_settings:v2";
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MODEL_NAME_PATTERN = /^[A-Za-z0-9._:-]+$/;
-const MAX_ALLOWLIST_ENTRIES = 500;
-const MAX_ALLOWLIST_BODY_BYTES = 50_000;
 const MAX_SETTINGS_BODY_BYTES = 50_000;
 const MAX_OPEN_DATA_PROXY_BODY_BYTES = 20_000;
 const MAX_RAG_QUERY_BODY_BYTES = 12_000;
@@ -82,14 +72,6 @@ const getCorsHeaders = (origin: string | null, env: Env) => {
     "Access-Control-Expose-Headers": "ETag",
     "Vary": "Origin",
   };
-};
-
-type AllowlistRecord = {
-  updatedAt: string;
-  updatedBy: string | null;
-  version: number;
-  count: number;
-  entriesHash: string;
 };
 
 type RunConfig = {
@@ -221,39 +203,6 @@ const RUN_CONFIG_DEFAULTS: RunConfig = {
   earlyStopNewSources: 3,
 };
 
-const getAdminEmails = (env: Env) => {
-  const raw = (env.ALLOWLIST_ADMIN_EMAILS || "")
-    .split(",")
-    .map((entry) => entry.trim().toLowerCase())
-    .filter(Boolean);
-  return new Set(raw);
-};
-
-const normalizeAllowlistEntries = (rawEntries: unknown) => {
-  if (!Array.isArray(rawEntries)) {
-    return { entries: [], invalid: [], error: "entries must be an array of strings." };
-  }
-  const entries: string[] = [];
-  const invalid: string[] = [];
-  const seen = new Set<string>();
-  for (const item of rawEntries) {
-    if (typeof item !== "string") {
-      invalid.push(String(item));
-      continue;
-    }
-    const value = item.trim().toLowerCase();
-    if (!value) continue;
-    if (!EMAIL_PATTERN.test(value)) {
-      invalid.push(value);
-      continue;
-    }
-    if (seen.has(value)) continue;
-    seen.add(value);
-    entries.push(value);
-  }
-  return { entries, invalid, error: "" };
-};
-
 const getSettingsStorageKey = async (email: string) => {
   const hashed = await hashValue(email);
   return `${SETTINGS_KEY_PREFIX}${hashed}`;
@@ -287,12 +236,11 @@ const isPrivateHostname = (hostname: string) => {
   return false;
 };
 
-type OutboundContext = "open-data" | "openai" | "gemini" | "cloudflare";
+type OutboundContext = "open-data" | "openai" | "gemini";
 
 const OUTBOUND_ALLOWED_HOSTS: Record<Exclude<OutboundContext, "open-data">, Set<string>> = {
   openai: new Set(["api.openai.com"]),
   gemini: new Set(["generativelanguage.googleapis.com"]),
-  cloudflare: new Set(["api.cloudflare.com"])
 };
 
 const isAllowedOutbound = (url: URL, context: OutboundContext) => {
@@ -597,22 +545,6 @@ const normalizeSettingsPayload = (rawPayload: unknown): NormalizedSettingsPayloa
   return { settings };
 };
 
-const summarizeDomains = (entries: string[], max = 5) => {
-  const counts = new Map<string, number>();
-  for (const entry of entries) {
-    const [, domainRaw] = entry.split("@");
-    if (!domainRaw) continue;
-    const domain = domainRaw.toLowerCase();
-    counts.set(domain, (counts.get(domain) || 0) + 1);
-  }
-  const summary = Array.from(counts.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, max)
-    .map(([domain, count]) => `${domain}:${count}`)
-    .join(", ");
-  return summary || "none";
-};
-
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const fetchWithRetry = async (url: string, options: RequestInit, attempts = 3, context: OutboundContext) => {
@@ -629,162 +561,6 @@ const fetchWithRetry = async (url: string, options: RequestInit, attempts = 3, c
     return response;
   }
   return lastResponse as Response;
-};
-
-const isEmailRule = (rule: unknown) => {
-  if (!rule || typeof rule !== "object") return false;
-  return "email" in (rule as Record<string, unknown>);
-};
-
-const replaceEmailIncludeRules = (includeRules: unknown[], emailRules: Array<Record<string, unknown>>) => {
-  const updated: Array<Record<string, unknown>> = [];
-  let inserted = false;
-  for (const rule of includeRules) {
-    if (isEmailRule(rule)) {
-      if (!inserted) {
-        updated.push(...emailRules);
-        inserted = true;
-      }
-      continue;
-    }
-    if (rule && typeof rule === "object") {
-      updated.push(rule as Record<string, unknown>);
-    }
-  }
-  if (!inserted) {
-    updated.push(...emailRules);
-  }
-  return updated;
-};
-
-const getPolicyField = <T>(policy: Record<string, unknown>, snake: string, camel: string) => {
-  if (snake in policy) return policy[snake] as T;
-  if (camel in policy) return policy[camel] as T;
-  return undefined;
-};
-
-const summarizeCloudflareApiFailure = (response: Response, payload: any) => {
-  const status = response.status;
-  const apiErrors = Array.isArray(payload?.errors)
-    ? payload.errors
-      .map((entry: any) => {
-        const code = typeof entry?.code === "number" || typeof entry?.code === "string"
-          ? String(entry.code)
-          : "unknown";
-        const message = typeof entry?.message === "string" ? entry.message : "unknown error";
-        return `${code}:${message}`;
-      })
-      .filter(Boolean)
-    : [];
-  if (apiErrors.length > 0) {
-    return `status ${status} (${apiErrors.join("; ")})`;
-  }
-  return `status ${status}`;
-};
-
-const fetchAccessPolicy = async (env: Env) => {
-  const { CF_API_TOKEN, CF_ACCOUNT_ID, CF_ACCESS_APP_ID, CF_ACCESS_POLICY_ID } = env;
-  if (!CF_API_TOKEN || !CF_ACCOUNT_ID || !CF_ACCESS_APP_ID || !CF_ACCESS_POLICY_ID) {
-    throw new Error("Cloudflare Access policy secrets are not configured.");
-  }
-  const url = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/access/apps/${CF_ACCESS_APP_ID}/policies/${CF_ACCESS_POLICY_ID}`;
-  const headers = {
-    "Content-Type": "application/json",
-    "Authorization": `Bearer ${CF_API_TOKEN}`,
-  };
-
-  const currentResponse = await fetchWithRetry(url, { method: "GET", headers }, 3, "cloudflare");
-  const currentText = await currentResponse.text();
-  let currentJson: any;
-  try {
-    currentJson = JSON.parse(currentText);
-  } catch (_) {
-    throw new Error("Unable to parse Cloudflare policy response.");
-  }
-  if (!currentResponse.ok || !currentJson?.success) {
-    throw new Error(`Failed to fetch Cloudflare Access policy (${summarizeCloudflareApiFailure(currentResponse, currentJson)}).`);
-  }
-  return {
-    policy: currentJson.result as Record<string, unknown>,
-    url,
-    headers
-  };
-};
-
-const extractAllowlistEntries = (policy: Record<string, unknown>) => {
-  const includeRules = Array.isArray(policy.include) ? policy.include : [];
-  const entries: string[] = [];
-  for (const rule of includeRules) {
-    if (!rule || typeof rule !== "object") continue;
-    const emailRule = (rule as Record<string, any>).email;
-    if (!emailRule) continue;
-    if (typeof emailRule === "string") {
-      entries.push(emailRule);
-      continue;
-    }
-    if (typeof emailRule === "object" && typeof emailRule.email === "string") {
-      entries.push(emailRule.email);
-    }
-  }
-  return Array.from(new Set(entries.map((entry) => entry.trim().toLowerCase()).filter(Boolean))).sort();
-};
-
-const updateAccessPolicy = async (env: Env, entries: string[]) => {
-  const { policy: currentPolicy, url, headers } = await fetchAccessPolicy(env);
-  const includeRules = Array.isArray(currentPolicy.include) ? currentPolicy.include : [];
-  const emailRules = entries.map((entry) => ({ email: { email: entry } }));
-  const updatedInclude = replaceEmailIncludeRules(includeRules, emailRules);
-  if (updatedInclude.length === 0) {
-    throw new Error("Allowlist update would remove all include rules.");
-  }
-
-  const payload: Record<string, unknown> = {
-    name: currentPolicy.name,
-    decision: currentPolicy.decision,
-    include: updatedInclude,
-    exclude: getPolicyField(currentPolicy, "exclude", "exclude") || [],
-    require: getPolicyField(currentPolicy, "require", "require") || [],
-    precedence: getPolicyField<number>(currentPolicy, "precedence", "precedence"),
-    session_duration: getPolicyField<string>(currentPolicy, "session_duration", "sessionDuration"),
-    purpose_justification_required: getPolicyField<boolean>(
-      currentPolicy,
-      "purpose_justification_required",
-      "purposeJustificationRequired"
-    ),
-    purpose_justification_prompt: getPolicyField<string>(
-      currentPolicy,
-      "purpose_justification_prompt",
-      "purposeJustificationPrompt"
-    ),
-    approval_required: getPolicyField<boolean>(currentPolicy, "approval_required", "approvalRequired"),
-    approval_groups: getPolicyField<unknown[]>(currentPolicy, "approval_groups", "approvalGroups"),
-    isolation_required: getPolicyField<boolean>(currentPolicy, "isolation_required", "isolationRequired"),
-  };
-
-  for (const [key, value] of Object.entries(payload)) {
-    if (value === undefined) delete payload[key];
-  }
-
-  const updateResponse = await fetchWithRetry(
-    url,
-    {
-      method: "PUT",
-      headers,
-      body: JSON.stringify(payload),
-    },
-    3,
-    "cloudflare"
-  );
-  const updateText = await updateResponse.text();
-  let updateJson: any;
-  try {
-    updateJson = JSON.parse(updateText);
-  } catch (_) {
-    throw new Error("Unable to parse Cloudflare policy update response.");
-  }
-  if (!updateResponse.ok || !updateJson?.success) {
-    throw new Error(`Failed to update Cloudflare Access policy (${summarizeCloudflareApiFailure(updateResponse, updateJson)}).`);
-  }
 };
 
 const readJsonBody = async (request: Request, maxBytes: number) => {
@@ -899,143 +675,6 @@ export default {
         status: upstream.status,
         headers: responseHeaders
       });
-    }
-
-    if (url.pathname === "/api/access/allowlist") {
-      if (request.method !== "GET" && request.method !== "POST" && request.method !== "PUT") {
-        return json({ error: "Method not allowed" }, 405, corsHeaders);
-      }
-
-      const getPolicyTimestamp = (policy: Record<string, unknown>) => {
-        return getPolicyField<string>(policy, "updated_at", "updatedAt")
-          || getPolicyField<string>(policy, "modified_on", "modifiedOn")
-          || null;
-      };
-
-      const loadAllowlistSnapshot = async () => {
-        const { policy } = await fetchAccessPolicy(env);
-        const entries = extractAllowlistEntries(policy);
-        const entriesHash = await hashEntries(entries);
-        const stored = await env.ACCESS_ALLOWLIST_KV.get<AllowlistRecord>(ACCESS_ALLOWLIST_KEY, "json");
-        const policyUpdatedAt = getPolicyTimestamp(policy);
-        const updatedAt = stored?.updatedAt || policyUpdatedAt || new Date().toISOString();
-        const version = stored?.version || 0;
-        const record: AllowlistRecord = {
-          updatedAt,
-          updatedBy: null,
-          version,
-          count: entries.length,
-          entriesHash,
-        };
-
-        if (!stored || stored.entriesHash !== entriesHash || stored.count !== entries.length || stored.updatedBy) {
-          await env.ACCESS_ALLOWLIST_KV.put(ACCESS_ALLOWLIST_KEY, JSON.stringify(record));
-        }
-
-        return { entries, record };
-      };
-
-      if (request.method === "GET") {
-        try {
-          const { entries, record } = await loadAllowlistSnapshot();
-          const responseBody = {
-            entries,
-            updatedAt: record.updatedAt || null,
-            updatedBy: record.updatedBy || null,
-            version: record.version,
-            count: entries.length,
-            policyUpdated: false,
-          };
-          const headers = {
-            ...corsHeaders,
-            "ETag": record.updatedAt || "",
-          };
-          return json(responseBody, 200, headers);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : "Failed to fetch allowlist.";
-          return json({ error: message }, 502, corsHeaders);
-        }
-      }
-
-      const accessJwt = request.headers.get(ACCESS_JWT_HEADER);
-      const accessEmail = request.headers.get(ACCESS_EMAIL_HEADER)?.toLowerCase() || "";
-      if (!accessJwt || !accessEmail) {
-        return json({ error: "Access authentication required." }, 403, corsHeaders);
-      }
-      const adminEmails = getAdminEmails(env);
-      if (adminEmails.size > 0 && !adminEmails.has(accessEmail)) {
-        return json({ error: "Not authorized to update allowlist." }, 403, corsHeaders);
-      }
-
-      const { data, error } = await readJsonBody(request, MAX_ALLOWLIST_BODY_BYTES);
-      if (error) {
-        return json({ error }, 400, corsHeaders);
-      }
-      const expectedUpdatedAt = (data?.expectedUpdatedAt || request.headers.get("If-Match") || "").trim();
-
-      const stored = await env.ACCESS_ALLOWLIST_KV.get<AllowlistRecord>(ACCESS_ALLOWLIST_KEY, "json");
-      if (stored?.updatedAt && !expectedUpdatedAt) {
-        return json({ error: "expectedUpdatedAt is required for updates.", updatedAt: stored.updatedAt }, 428, corsHeaders);
-      }
-      if (stored?.updatedAt && expectedUpdatedAt && stored.updatedAt !== expectedUpdatedAt) {
-        try {
-          const { entries, record } = await loadAllowlistSnapshot();
-          return json({
-            error: "Allowlist has been updated since last fetch.",
-            updatedAt: record.updatedAt,
-            updatedBy: record.updatedBy,
-            entries,
-            count: entries.length,
-            version: record.version,
-          }, 409, corsHeaders);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : "Allowlist has been updated since last fetch.";
-          return json({ error: message }, 409, corsHeaders);
-        }
-      }
-
-      const normalized = normalizeAllowlistEntries(data?.entries);
-      if (normalized.error) {
-        return json({ error: normalized.error }, 400, corsHeaders);
-      }
-      if (normalized.invalid.length > 0) {
-        return json({ error: "Invalid email entries.", invalid: normalized.invalid }, 400, corsHeaders);
-      }
-      if (normalized.entries.length > MAX_ALLOWLIST_ENTRIES) {
-        return json({ error: `Allowlist exceeds ${MAX_ALLOWLIST_ENTRIES} entries.` }, 400, corsHeaders);
-      }
-
-      try {
-        await updateAccessPolicy(env, normalized.entries);
-      } catch (err) {
-        console.error("Allowlist policy update failed.", {
-          count: normalized.entries.length,
-          domains: summarizeDomains(normalized.entries),
-        });
-        const message = err instanceof Error ? err.message : "Policy update failed.";
-        return json({ error: message }, 502, corsHeaders);
-      }
-
-      const updatedAt = new Date().toISOString();
-      const record = await buildAllowlistMetadata({
-        entries: normalized.entries,
-        updatedAt,
-        version: (stored?.version || 0) + 1,
-      });
-      await env.ACCESS_ALLOWLIST_KV.put(ACCESS_ALLOWLIST_KEY, JSON.stringify(record));
-      console.log("Allowlist updated.", {
-        count: normalized.entries.length,
-        domains: summarizeDomains(normalized.entries),
-      });
-
-      return json({
-        entries: normalized.entries,
-        updatedAt: record.updatedAt,
-        updatedBy: record.updatedBy,
-        version: record.version,
-        count: normalized.entries.length,
-        policyUpdated: true,
-      }, 200, corsHeaders);
     }
 
     if (url.pathname === "/api/settings") {

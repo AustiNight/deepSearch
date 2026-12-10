@@ -11,7 +11,6 @@ import { getOpenAIModelDefaults, loadModelOverrides, saveModelOverrides } from '
 import { resolveProxyBaseUrl } from './services/proxyBaseUrl';
 import { deleteSavedReport, listSavedReports, loadSavedReport, saveReportToHistory, type SavedReportSummary } from './services/reportHistory';
 import { formatUsd } from './services/usageLedger';
-import { fetchAllowlist, updateAllowlist, type AllowlistUpdateResult } from './services/accessAllowlistService';
 import {
   fetchUniversalSettings,
   updateUniversalSettings,
@@ -34,8 +33,6 @@ import { dispatchTransparencyMapInvalidate } from './services/transparencyMapEve
 import { initTransparencyMapStore } from './services/transparencyMapStore';
 import {
   hasLocalSettingsSnapshot,
-  readAllowlist,
-  readAllowlistUpdatedAt,
   readProvider,
   readProviderKey,
   readRunConfig,
@@ -46,8 +43,6 @@ import {
   consumeOptionalKeysPersistenceInvalidation,
   isOptionalKeysPersistenceSupported,
   updateSettingsMetadata,
-  writeAllowlist,
-  writeAllowlistUpdatedAt,
   writeProvider,
   writeProviderKey,
   writeRunConfig,
@@ -188,7 +183,6 @@ const DEFAULT_RUN_CONFIG: RunConfig = {
 
 const MODEL_NAME_PATTERN = /^[A-Za-z0-9._:-]+$/;
 const isModelNameValid = (value: string) => MODEL_NAME_PATTERN.test(value.trim());
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const OPENAI_MODEL_SUGGESTIONS = [
   'gpt-6.2-sol',
@@ -223,25 +217,6 @@ const sanitizeModelOverrideDraft = (overrides: ModelOverrides): ModelOverrides =
   return sanitized;
 };
 
-const parseAllowlistText = (text: string) => {
-  const entries: string[] = [];
-  const invalid: string[] = [];
-  const seen = new Set<string>();
-  const chunks = text.split(/[\n,]+/);
-  for (const chunk of chunks) {
-    const value = chunk.trim().toLowerCase();
-    if (!value) continue;
-    if (!EMAIL_PATTERN.test(value)) {
-      invalid.push(value);
-      continue;
-    }
-    if (seen.has(value)) continue;
-    seen.add(value);
-    entries.push(value);
-  }
-  return { entries, invalid };
-};
-
 const isUniversalSettingsFetchFailure = (
   result: UniversalSettingsFetchResult
 ): result is Extract<UniversalSettingsFetchResult, { ok: false }> => result.ok === false;
@@ -249,10 +224,6 @@ const isUniversalSettingsFetchFailure = (
 const isUniversalSettingsUpdateFailure = (
   result: UniversalSettingsUpdateResult
 ): result is Extract<UniversalSettingsUpdateResult, { ok: false }> => result.ok === false;
-
-const isAllowlistUpdateFailure = (
-  result: AllowlistUpdateResult
-): result is Extract<AllowlistUpdateResult, { ok: false }> => result.ok === false;
 
 const sanitizeOpenDataAuth = (input: OpenDataAuthConfig): OpenDataAuthConfig => {
   const normalize = (value?: string) => {
@@ -311,14 +282,6 @@ const App: React.FC = () => {
   const [ragError, setRagError] = useState('');
   const [ragContextMeta, setRagContextMeta] = useState<{ context: string; query: string; usedAt: number } | null>(null);
   const [bulkModelValue, setBulkModelValue] = useState('');
-  const [accessAllowlist, setAccessAllowlist] = useState<string[]>([]);
-  const [draftAllowlistText, setDraftAllowlistText] = useState('');
-  const [allowlistInput, setAllowlistInput] = useState('');
-  const [allowlistInputError, setAllowlistInputError] = useState('');
-  const [allowlistCopyStatus, setAllowlistCopyStatus] = useState('');
-  const [allowlistUpdatedAt, setAllowlistUpdatedAt] = useState<string | null>(null);
-  const [allowlistSyncStatus, setAllowlistSyncStatus] = useState<{ tone: 'success' | 'error' | 'warning' | 'info'; message: string } | null>(null);
-  const [allowlistSyncing, setAllowlistSyncing] = useState(false);
   const [settingsSyncStatus, setSettingsSyncStatus] = useState<{ tone: 'success' | 'error' | 'warning' | 'info'; message: string } | null>(null);
   const [settingsSyncing, setSettingsSyncing] = useState(false);
   const [settingsUpdatedAt, setSettingsUpdatedAt] = useState<string | null>(null);
@@ -488,10 +451,6 @@ const App: React.FC = () => {
     if (payload.openDataConfig) {
       updateOpenDataConfig(payload.openDataConfig, { persist: getOpenDataPersistencePreference() });
     }
-    if (Array.isArray(payload.accessAllowlist)) {
-      setAccessAllowlist(payload.accessAllowlist);
-      writeAllowlist(JSON.stringify(payload.accessAllowlist));
-    }
     if (options?.updateDraft) {
       setDraftProvider(payload.provider);
       setDraftRunConfig(payload.runConfig);
@@ -506,9 +465,6 @@ const App: React.FC = () => {
       if (payload.openDataConfig?.auth) {
         setDraftOpenDataAuth(payload.openDataConfig.auth);
       }
-      if (Array.isArray(payload.accessAllowlist)) {
-        setDraftAllowlistText(payload.accessAllowlist.join('\n'));
-      }
     }
   };
 
@@ -516,49 +472,6 @@ const App: React.FC = () => {
     const stamp = new Date().toISOString();
     updateSettingsMetadata({ localUpdatedAt: stamp });
     dispatchSettingsUpdate({ localUpdatedAt: stamp, source: 'local' });
-  };
-
-  const areAllowlistsEqual = (left: string[], right: string[]) => {
-    if (left.length !== right.length) return false;
-    const setLeft = new Set(left);
-    for (const entry of right) {
-      if (!setLeft.has(entry)) return false;
-    }
-    return true;
-  };
-
-  const refreshAllowlistFromWorker = async (showStatus: boolean, updateDraft = false) => {
-    setAllowlistSyncing(true);
-    if (showStatus) {
-      setAllowlistSyncStatus({ tone: 'info', message: 'SYNCING ACCESS ALLOWLIST…' });
-    }
-    try {
-      const data = await fetchAllowlist();
-      const entries = Array.isArray(data?.entries) ? data.entries : [];
-      setAccessAllowlist(entries);
-      writeAllowlist(JSON.stringify(entries));
-      if (data?.updatedAt) {
-        setAllowlistUpdatedAt(data.updatedAt);
-        writeAllowlistUpdatedAt(data.updatedAt);
-      } else {
-        setAllowlistUpdatedAt(null);
-        writeAllowlistUpdatedAt(null);
-      }
-      if (updateDraft) {
-        setDraftAllowlistText(entries.join('\n'));
-      }
-      if (showStatus) {
-        const stamp = data?.updatedAt ? ` (updated ${new Date(data.updatedAt).toLocaleString()})` : '';
-        setAllowlistSyncStatus({ tone: 'success', message: `ALLOWLIST SYNCED${stamp}` });
-      }
-    } catch (err) {
-      if (showStatus) {
-        const message = err instanceof Error ? err.message : 'Allowlist sync failed.';
-        setAllowlistSyncStatus({ tone: 'error', message: `SYNC FAILED: ${message}` });
-      }
-    } finally {
-      setAllowlistSyncing(false);
-    }
   };
 
   const syncUniversalSettingsFromCloud = async (localSnapshot: UniversalSettingsPayload, hasLocalSettings: boolean) => {
@@ -671,32 +584,6 @@ const App: React.FC = () => {
     const storedOverrides = sanitizeModelOverrideDraft(loadModelOverrides());
     setModelOverrides(storedOverrides);
 
-    let resolvedAllowlist: string[] = [];
-    try {
-      const storedAllowlist = readAllowlist();
-      if (storedAllowlist) {
-        try {
-          const parsed = JSON.parse(storedAllowlist);
-          if (Array.isArray(parsed)) {
-            resolvedAllowlist = parseAllowlistText(parsed.join('\n')).entries;
-          } else if (typeof parsed === 'string') {
-            resolvedAllowlist = parseAllowlistText(parsed).entries;
-          }
-        } catch (_) {
-          resolvedAllowlist = parseAllowlistText(storedAllowlist).entries;
-        }
-      }
-    } catch (_) {
-      // ignore
-    }
-    setAccessAllowlist(resolvedAllowlist);
-
-    try {
-      const storedUpdatedAt = readAllowlistUpdatedAt();
-      if (storedUpdatedAt) setAllowlistUpdatedAt(storedUpdatedAt);
-    } catch (_) {
-      // ignore
-    }
 
     try {
       const meta = readSettingsMetadata();
@@ -739,7 +626,6 @@ const App: React.FC = () => {
 
     const init = async () => {
       await syncUniversalSettingsFromCloud(localSnapshot, hasLocalSettings);
-      await refreshAllowlistFromWorker(false);
     };
 
     void init();
@@ -816,53 +702,6 @@ const App: React.FC = () => {
     setModelOverrides(sanitizedOverrides);
     saveModelOverrides(sanitizedOverrides);
 
-    const sanitizedAllowlist = parseAllowlistText(draftAllowlistText).entries;
-    const allowlistChanged = !areAllowlistsEqual(sanitizedAllowlist, accessAllowlist);
-    let allowlistOk = true;
-    if (allowlistChanged) {
-      setAllowlistSyncStatus({ tone: 'info', message: 'SYNCING ACCESS ALLOWLIST…' });
-      setAllowlistSyncing(true);
-      try {
-        const allowlistResult = await updateAllowlist(sanitizedAllowlist, allowlistUpdatedAt);
-        if (!isAllowlistUpdateFailure(allowlistResult)) {
-          const { entries, updatedAt } = allowlistResult.data;
-          const resolvedEntries = Array.isArray(entries) ? entries : sanitizedAllowlist;
-          setAccessAllowlist(resolvedEntries);
-          writeAllowlist(JSON.stringify(resolvedEntries));
-          if (updatedAt) {
-            setAllowlistUpdatedAt(updatedAt);
-            writeAllowlistUpdatedAt(updatedAt);
-          }
-          setDraftAllowlistText(resolvedEntries.join('\n'));
-          setAllowlistSyncStatus({
-            tone: 'success',
-            message: `SYNCED TO CLOUDFLARE ACCESS (${resolvedEntries.length} ENTRIES).`
-          });
-        } else if (allowlistResult.status === 409 || allowlistResult.status === 428) {
-          allowlistOk = false;
-          setAllowlistSyncStatus({
-            tone: 'warning',
-            message: 'ALLOWLIST CHANGED ON SERVER. REFRESH BEFORE RESUBMITTING.'
-          });
-        } else {
-          allowlistOk = false;
-          setAllowlistSyncStatus({
-            tone: 'error',
-            message: `SYNC FAILED: ${allowlistResult.error}`
-          });
-        }
-      } catch (err) {
-        allowlistOk = false;
-        const message = err instanceof Error ? err.message : 'Allowlist sync failed.';
-        setAllowlistSyncStatus({
-          tone: 'error',
-          message: `SYNC FAILED: ${message}`
-        });
-      } finally {
-        setAllowlistSyncing(false);
-      }
-    }
-
     const settingsPayload = buildUniversalSettingsPayload({
       provider: draftProvider,
       runConfig: nextRunConfig,
@@ -932,7 +771,7 @@ const App: React.FC = () => {
       setSettingsSyncing(false);
     }
 
-    if (allowlistOk && settingsOk) {
+    if (settingsOk) {
       setShowSettings(false);
     }
   };
@@ -951,11 +790,6 @@ const App: React.FC = () => {
     setOpenDataPersist(getOpenDataPersistencePreference());
     setOpenDataPersistNeedsReconsent(consumeOptionalKeysPersistenceInvalidation());
     setBulkModelValue('');
-    setDraftAllowlistText(accessAllowlist.join('\n'));
-    setAllowlistInput('');
-    setAllowlistInputError('');
-    setAllowlistCopyStatus('');
-    setAllowlistSyncStatus(null);
     setShowSettings(true);
   };
 
@@ -1008,44 +842,6 @@ const App: React.FC = () => {
     const socrataToken = (draftOpenDataAuth.socrataAppToken || '').trim();
     const arcgisApiKey = (draftOpenDataAuth.arcgisApiKey || '').trim();
     const geocodingEmail = (draftOpenDataAuth.geocodingEmail || '').trim();
-
-  const { entries: draftAllowlistEntries, invalid: draftAllowlistInvalid } = parseAllowlistText(draftAllowlistText);
-
-  const handleAddAllowlistEntry = () => {
-    const value = allowlistInput.trim().toLowerCase();
-    if (!value) return;
-    if (!EMAIL_PATTERN.test(value)) {
-      setAllowlistInputError('Invalid email format.');
-      return;
-    }
-    setAllowlistInputError('');
-    const nextEntries = draftAllowlistEntries.includes(value)
-      ? draftAllowlistEntries
-      : [...draftAllowlistEntries, value];
-    setDraftAllowlistText(nextEntries.join('\n'));
-    setAllowlistInput('');
-  };
-
-  const handleRemoveAllowlistEntry = () => {
-    const value = allowlistInput.trim().toLowerCase();
-    if (!value) return;
-    setAllowlistInputError('');
-    const nextEntries = draftAllowlistEntries.filter(entry => entry !== value);
-    setDraftAllowlistText(nextEntries.join('\n'));
-    setAllowlistInput('');
-  };
-
-  const handleCopyAllowlist = async () => {
-    const payload = draftAllowlistEntries.join('\n');
-    if (!payload) return;
-    try {
-      await navigator.clipboard.writeText(payload);
-      setAllowlistCopyStatus('COPIED');
-    } catch (_) {
-      setAllowlistCopyStatus('COPY FAILED');
-    }
-    window.setTimeout(() => setAllowlistCopyStatus(''), 2000);
-  };
 
   const {
     agents,
@@ -1653,101 +1449,10 @@ const App: React.FC = () => {
                 </div>
               </div>
 
-              <div className="border border-gray-800 rounded p-3 bg-black/30 space-y-2">
-                <div className="flex items-center justify-between">
-                  <label className="block text-xs font-mono text-gray-400">CLOUDFLARE ACCESS ALLOWLIST</label>
-                  <div className="flex items-center gap-2">
-                    {allowlistCopyStatus && (
-                      <span className="text-[10px] font-mono text-gray-500">{allowlistCopyStatus}</span>
-                    )}
-                    <button
-                      onClick={() => refreshAllowlistFromWorker(true, true)}
-                      disabled={allowlistSyncing}
-                      className="text-[10px] font-mono text-gray-400 hover:text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                      {allowlistSyncing ? 'SYNCING…' : 'REFRESH'}
-                    </button>
-                    <button
-                      onClick={handleCopyAllowlist}
-                      className="text-[10px] font-mono text-gray-400 hover:text-white transition-colors"
-                    >
-                      COPY ALLOWLIST
-                    </button>
-                  </div>
-                </div>
-                <textarea
-                  rows={4}
-                  value={draftAllowlistText}
-                  onChange={(e) => setDraftAllowlistText(e.target.value)}
-                  placeholder="user@example.com&#10;teammate@company.com"
-                  className="w-full bg-black border border-gray-700 rounded p-2 text-xs focus:border-cyber-green outline-none transition-colors font-mono text-cyber-green"
-                />
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={allowlistInput}
-                    onChange={(e) => {
-                      setAllowlistInput(e.target.value);
-                      if (allowlistInputError) setAllowlistInputError('');
-                    }}
-                    onKeyDown={(e) => e.key === 'Enter' && handleAddAllowlistEntry()}
-                    placeholder="person@domain.com"
-                    className="flex-1 bg-black border border-gray-700 rounded p-2 text-xs focus:border-cyber-green outline-none transition-colors font-mono text-cyber-green"
-                  />
-                  <button
-                    onClick={handleAddAllowlistEntry}
-                    className="px-3 py-2 text-xs font-mono border border-gray-700 rounded text-gray-400 hover:text-white hover:border-gray-500 transition-colors"
-                  >
-                    ADD
-                  </button>
-                  <button
-                    onClick={handleRemoveAllowlistEntry}
-                    className="px-3 py-2 text-xs font-mono border border-gray-700 rounded text-gray-400 hover:text-white hover:border-gray-500 transition-colors"
-                  >
-                    REMOVE
-                  </button>
-                </div>
-                {allowlistInputError && (
-                  <p className="text-[10px] text-red-500 font-mono">{allowlistInputError}</p>
-                )}
-                {draftAllowlistInvalid.length > 0 && (
-                  <p className="text-[10px] text-yellow-500 font-mono">
-                    Invalid entries ignored: {draftAllowlistInvalid.slice(0, 3).join(', ')}
-                    {draftAllowlistInvalid.length > 3 ? '…' : ''}
-                  </p>
-                )}
-                {allowlistSyncStatus && (
-                  <p
-                    className={`text-[10px] font-mono ${
-                      allowlistSyncStatus.tone === 'success'
-                        ? 'text-cyber-green'
-                        : allowlistSyncStatus.tone === 'warning'
-                          ? 'text-yellow-500'
-                          : allowlistSyncStatus.tone === 'error'
-                            ? 'text-red-500'
-                            : 'text-gray-500'
-                    }`}
-                  >
-                    {allowlistSyncStatus.message}
-                  </p>
-                )}
-                {allowlistUpdatedAt && (
-                  <p className="text-[10px] text-gray-500 font-mono">
-                    Last synced: {new Date(allowlistUpdatedAt).toLocaleString()}
-                  </p>
-                )}
-                <p className="text-[10px] text-gray-500">
-                  Synced to Cloudflare Access on Save. This helper only prepares an Access policy allowlist; it does not secure the client app.
+              <div className="border border-gray-800 rounded p-3 bg-black/30">
+                <p className="text-xs font-mono text-gray-400">
+                  Access is managed at <a href="https://access.aulson.pro" target="_blank" rel="noopener noreferrer" className="text-cyber-green underline">https://access.aulson.pro</a>
                 </p>
-                <p className="text-[10px] text-gray-500">
-                  Example: copy the list below into Cloudflare Access → Include → Emails in when syncing is unavailable.
-                </p>
-                <pre className="text-[10px] text-gray-500 bg-black/60 border border-gray-800 rounded p-2 whitespace-pre-wrap font-mono">
-{`Include
-  Emails in
-    user@example.com
-    teammate@company.com`}
-                </pre>
               </div>
 
               <div>
@@ -2054,7 +1759,7 @@ const App: React.FC = () => {
                   </button>
                   <button
                     onClick={handleSaveKey}
-                    disabled={allowlistSyncing || settingsSyncing}
+                    disabled={settingsSyncing}
                     className="flex items-center gap-2 px-4 py-2 bg-cyber-gray border border-gray-600 hover:border-cyber-green hover:bg-gray-800 text-white font-mono text-xs uppercase tracking-widest transition-all disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <Save className="w-4 h-4" /> Save Configuration

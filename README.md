@@ -29,7 +29,7 @@ View your app in AI Studio: https://ai.studio/apps/drive/15nbWFNEYh8ec84B_f70xPi
 Open the **SYSTEM_CONFIG** modal (gear icon) to adjust runtime settings.
 
 - OpenAI model overrides: set **OPENAI MODEL PER AGENT ROLE** (only visible when `LLM_PROVIDER=openai`) to customize models per role. Overrides are stored in `overseer_model_overrides` and take precedence over `OPENAI_MODEL_FAST/OPENAI_MODEL_REASONING`.
-- Cloudflare Access allowlist: manage **CLOUDFLARE ACCESS ALLOWLIST** entries and click **SAVE** to sync them to Cloudflare Access via the Worker (`/api/access/allowlist`). The Access policy is the source of truth; KV stores metadata only and the list is cached locally in `overseer_access_allowlist`. **COPY ALLOWLIST** remains as a manual fallback. This helper does not secure the client; Access policy does.
+- Access: managed at https://access.aulson.pro (the in-app allowlist editor was removed).
 - Universal settings sync: **Save Configuration** syncs shared household settings to the cloud (provider, run config, model overrides, key overrides, open-data auth/settings) for all Cloudflare Access-approved users. On success, the modal closes; on errors or conflicts it stays open and shows status details.
 
 ## Search & Runs
@@ -132,5 +132,5 @@ Use `.ralph/runbooks/openai-worker-secret-rotation.md` for the timed, terminal-o
 
 Notes:
 - If `PROXY_BASE_URL` is set, the app will use that proxy base and no client API keys are required.
-- In local `vite` development, when `PROXY_BASE_URL` is not set, `/api/*` is proxied to `DEV_API_PROXY_TARGET` (default `http://127.0.0.1:8787`) so settings/allowlist endpoints resolve if `wrangler dev` is running.
+- In local `vite` development, when `PROXY_BASE_URL` is not set, `/api/*` is proxied to `DEV_API_PROXY_TARGET` (default `http://127.0.0.1:8787`) so settings endpoints resolve if `wrangler dev` is running.
 - `ADMIN_PASSWORD` is a client-side gate, not a security boundary. Real security comes from the proxy.

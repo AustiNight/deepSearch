@@ -8,12 +8,10 @@ compatibility_flags = ["nodejs_compat"]
 workers_dev = false
 preview_urls = false
 
-# KV namespace binding for Cloudflare Access allowlist sync and universal settings.
+# KV namespace binding for universal settings.
 # Replace the placeholder IDs below with real namespace IDs:
-# `wrangler kv namespace create ACCESS_ALLOWLIST_KV` (and --preview for preview_id).
 # `wrangler kv namespace create SETTINGS_KV` (and --preview for preview_id).
 kv_namespaces = [
-  { binding = "ACCESS_ALLOWLIST_KV", id = "d34711020d7843d0932ef8a10323bb68" },
   { binding = "SETTINGS_KV", id = "6486fb3de3cd4e90a46aead171c4bd92" }
 ]
 [vars]
