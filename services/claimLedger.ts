@@ -31,7 +31,25 @@ export type Claim = {
 
 export type RawClaim = Partial<Pick<Claim, "entity" | "attribute" | "value" | "sourceUrl" | "sentence" | "pageDate">>;
 
-const norm = (text: string) => text.toLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9.%$]+/g, " ").trim();
+// Units and number words written different ways on different pages mean the same value.
+const UNIT_SYNONYMS: Array<[RegExp, string]> = [
+  [/\b(kilometers|kilometres|kms)\b/g, "km"],
+  [/\b(miles|mile)\b/g, "mi"],
+  [/\b(bn|billions)\b/g, "billion"],
+  [/\b(mn|mln|millions)\b/g, "million"],
+  [/\b(percent|per cent)\b/g, "%"],
+  [/(us\$|\busd\b|\bu\.s\. dollars\b|\bdollars\b)/g, " "],
+  [/\ba\.m\./g, "am"],
+  [/\bp\.m\./g, "pm"]
+];
+
+const norm = (text: string) => {
+  let out = text.toLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g, "");
+  // "8.8bn" -> "8.8 bn" (then bn -> billion)
+  out = out.replace(/(\d)(billions?|millions?|bn|mn|mln|kms?|kilometers|kilometres|miles?|mi)\b/g, "$1 $2");
+  for (const [re, to] of UNIT_SYNONYMS) out = out.replace(re, to);
+  return out.replace(/[^a-z0-9.%$]+/g, " ").trim();
+};
 
 export const claimKey = (entity: string, attribute: string) => `${norm(entity)}|${norm(attribute)}`;
 

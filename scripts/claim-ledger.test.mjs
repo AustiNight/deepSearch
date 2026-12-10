@@ -19,6 +19,9 @@ assert.ok(findConfirmingSentence(page, { entity: "James Webb Space Telescope", a
 assert.equal(findConfirmingSentence(page, { entity: "James Webb Space Telescope", attribute: "development cost", value: "$10 billion" }), null);
 assert.equal(findConfirmingSentence("Launched in 120215 units", { entity: "x", attribute: "launch", value: "2021" }), null, "digits must stand alone");
 
+assert.ok(findConfirmingSentence("Webb orbits about 1.5 million kilometers from Earth.", { entity: "Webb", attribute: "distance from Earth", value: "1.5 million km" }), "unit synonyms match");
+assert.ok(findConfirmingSentence("Development cost: US$8.8bn in total.", { entity: "Webb", attribute: "development cost", value: "$8.8 billion" }), "bn = billion");
+
 // --- ledger: page check, disputes, shared neutral search ---
 {
   const pages = { "https://nasa.gov/a": { ok: true, text: page }, "https://blog.example/b": { ok: false, text: "", note: "HTTP 403" } };

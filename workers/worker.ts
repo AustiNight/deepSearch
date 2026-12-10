@@ -314,9 +314,11 @@ const PLACES_TEXT_SEARCH_FIELD_MASK = [
 ].join(",");
 
 const sanitizeProxyHeaders = (raw: unknown, userAgent?: string) => {
-  if (!raw || typeof raw !== "object") return {};
+  // Requests without headers still get Accept and the identifying User-Agent (Wikimedia, SEC and
+  // Nominatim refuse anonymous clients).
   const headers: Record<string, string> = {};
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+  const entries = raw && typeof raw === "object" ? Object.entries(raw as Record<string, unknown>) : [];
+  for (const [key, value] of entries) {
     if (!OPEN_DATA_PROXY_ALLOWED_HEADERS.has(key.toLowerCase())) continue;
     if (typeof value !== "string") continue;
     const trimmed = value.trim();
