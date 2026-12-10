@@ -33,6 +33,8 @@ export type GeocodeResult = {
   accuracyMeters?: number;
   provider?: string;
   confidence?: number;
+  /** Attribution the provider's terms require next to its results (e.g. OpenStreetMap). */
+  attribution?: string;
 };
 
 export type ParcelLookupInput = {

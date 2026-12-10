@@ -259,6 +259,18 @@ export interface FinalReport {
   completedAt?: number;
   /** Set when the report was opened from (or saved to) browser history. */
   savedId?: string;
+  /** Full open-data record sets behind the report (every matching row; downloadable as CSV). */
+  attachments?: Array<{
+    name: string;
+    datasetId: string;
+    sourceUrl: string;
+    query: string;
+    expected?: number;
+    fetched: number;
+    datasetUpdatedAt?: string;
+    attribution?: string;
+    rows: Array<Record<string, unknown>>;
+  }>;
 }
 
 export interface RunError {
@@ -367,7 +379,9 @@ export type DataGapStatus =
   | 'restricted'
   | 'stale'
   | 'ambiguous'
-  | 'conflict';
+  | 'conflict'
+  /** Coverage of this record was not determined (nothing found either way). Not the same as ambiguous. */
+  | 'unknown';
 export type DataGapReasonCode =
   | 'geocode_failed'
   | 'parcel_not_found'

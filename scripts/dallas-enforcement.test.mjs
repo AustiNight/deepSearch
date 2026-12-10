@@ -67,137 +67,81 @@ const runDallasPackFullHistoryQueryTest = async () => {
     auth: { socrataAppToken: "token-123" }
   });
 
+  const columns = {
+    "y9i7-p37p": ["acct", "appraisalyear", "st_num", "st_name", "prop_cl", "taxpaname1", "legal_1", "the_geom"],
+    "e7gq-4sah": ["permit_number", "permit_type", "issued_date", "street_address", "work_description", "value"],
+    "9qet-qt9e": ["co", "business_name", "address", "land_use", "date_issued"],
+    "d7e7-envw": ["service_request_number", "address", "service_request_type", "status", "created_date"],
+    "qv6i-rri7": ["incidentnum", "incident_address", "offincident", "date1", "status", "ro1name"]
+  };
+  // 1,500 police rows: more than one 1,000-row page, so paging must continue past page 1.
+  const policeRows = Array.from({ length: 1500 }, (_, i) => ({
+    incidentnum: `P-${i}`,
+    incident_address: "819 S VAN BUREN AVE",
+    offincident: i % 2 ? "THEFT" : "BURGLARY",
+    date1: `20${String(10 + (i % 15)).padStart(2, "0")}-01-01 00:00:00.0000000`,
+    status: "Closed",
+    ro1name: "OFFICER NAME"
+  }));
+  const rowsById = {
+    "y9i7-p37p": [{ acct: "000001", appraisalyear: "2026", st_num: "819", st_name: "S VAN BUREN AVE", prop_cl: "SFR", taxpaname1: "OWNER LLC", legal_1: "LOT 1" }],
+    "e7gq-4sah": [
+      { permit_number: "A", permit_type: "Building", issued_date: "01/05/19", street_address: "819 S VAN BUREN AVE", value: 10 },
+      { permit_number: "B", permit_type: "Building", issued_date: "12/29/25", street_address: "819 S VAN BUREN AVE", value: 20 }
+    ],
+    "9qet-qt9e": [],
+    "d7e7-envw": [{ service_request_number: "SR-1", address: "819 S VAN BUREN AVE, DALLAS, TX, 75208", service_request_type: "Code Compliance", status: "Closed", created_date: "2025-11-05T09:30:00.000" }],
+    "qv6i-rri7": policeRows
+  };
+
   global.fetch = buildProxyFetch((target) => {
     const normalized = String(target);
     calls.push(normalized);
-
     if (normalized.includes("Dallas_Address_Points_Locator/GeocodeServer/findAddressCandidates")) {
-      return buildResponse({
-        candidates: [
-          {
-            address: "819 S VAN BUREN AVE, DALLAS, TX 75208",
-            score: 99,
-            location: { x: -96.83, y: 32.74 }
-          }
-        ]
-      });
+      return buildResponse({ candidates: [{ address: "819 S VAN BUREN AVE, DALLAS, 75208", score: 99, location: { x: -96.83, y: 32.74 } }] });
     }
-
-    if (normalized.includes("/api/catalog/v1")) {
-      return buildResponse({
-        results: [
-          { resource: { id: "qv6i-rri7", name: "Police Incidents" } },
-          { resource: { id: "i2q3-6wr4", name: "311 Service Requests" } },
-          { resource: { id: "hy5f-5hrv", name: "Parcel Shapefile" } }
-        ]
-      });
+    const meta = normalized.match(/\/api\/views\/([a-z0-9-]+)\.json/);
+    if (meta) {
+      return buildResponse({ name: meta[1], viewType: "tabular", rowsUpdatedAt: 1796818369, columns: columns[meta[1]].map((fieldName) => ({ fieldName, dataTypeName: "text" })) });
     }
-
-    if (normalized.includes("/api/views/qv6i-rri7.json")) {
-      return buildResponse({
-        name: "Police Incidents",
-        viewType: "tabular",
-        displayType: "table",
-        columns: [
-          { fieldName: "incident_id", dataTypeName: "text" },
-          { fieldName: "incident_date", dataTypeName: "calendar_date" },
-          { fieldName: "incident_address", dataTypeName: "text" },
-          { fieldName: "offense", dataTypeName: "text" },
-          { fieldName: "location", dataTypeName: "location" }
-        ]
-      });
+    const resource = normalized.match(/\/resource\/([a-z0-9-]+)\.json\?(.*)$/);
+    if (resource) {
+      const params = new URLSearchParams(resource[2]);
+      const rows = rowsById[resource[1]];
+      if ((params.get("$select") || "").startsWith("count(*)")) return buildResponse([{ n: String(rows.length) }]);
+      const offset = Number(params.get("$offset") || 0);
+      const limit = Number(params.get("$limit") || 1000);
+      return buildResponse(rows.slice(offset, offset + limit));
     }
-
-    if (normalized.includes("/api/views/i2q3-6wr4.json")) {
-      return buildResponse({
-        name: "311 Service Requests",
-        viewType: "tabular",
-        displayType: "table",
-        columns: [
-          { fieldName: "service_request_number", dataTypeName: "text" },
-          { fieldName: "created_date", dataTypeName: "calendar_date" },
-          { fieldName: "service_request_address", dataTypeName: "text" },
-          { fieldName: "service_request_type", dataTypeName: "text" },
-          { fieldName: "location", dataTypeName: "location" }
-        ]
-      });
-    }
-
-    if (normalized.includes("/api/views/hy5f-5hrv.json")) {
-      return buildResponse({
-        name: "Parcel Shapefile",
-        viewType: "tabular",
-        displayType: "table",
-        columns: [
-          { fieldName: "parcel_id", dataTypeName: "text" },
-          { fieldName: "site_address", dataTypeName: "text" },
-          { fieldName: "location", dataTypeName: "location" }
-        ]
-      });
-    }
-
-    if (normalized.includes("/resource/qv6i-rri7.json")) {
-      return buildResponse([
-        {
-          incident_id: "P-1",
-          incident_date: "2025-12-12T13:00:00.000",
-          incident_address: "819 S VAN BUREN AVE",
-          offense: "THEFT",
-          location: { type: "Point", coordinates: [-96.83, 32.74] }
-        }
-      ]);
-    }
-
-    if (normalized.includes("/resource/i2q3-6wr4.json")) {
-      return buildResponse([
-        {
-          service_request_number: "SR-1",
-          created_date: "2025-11-05T09:30:00.000",
-          service_request_address: "819 S VAN BUREN AVE",
-          service_request_type: "Code Compliance",
-          location: { type: "Point", coordinates: [-96.83, 32.74] }
-        }
-      ]);
-    }
-
-    if (normalized.includes("/resource/hy5f-5hrv.json")) {
-      return buildResponse([
-        {
-          parcel_id: "PARCEL-1",
-          site_address: "819 S VAN BUREN AVE",
-          location: { type: "Point", coordinates: [-96.83, 32.74] }
-        }
-      ]);
-    }
-
     throw new Error(`Unexpected URL ${normalized}`);
   });
 
   const result = await runDallasEvidencePack({
     address: "819 S Van Buren Ave, Dallas, TX 75208",
-    jurisdiction: {
-      country: "US",
-      state: "TX",
-      county: "Dallas",
-      city: "Dallas"
-    }
+    jurisdiction: { country: "US", state: "TX", county: "Dallas", city: "Dallas" }
   });
 
-  const policeAttempts = result.queryAttempts.filter((attempt) => attempt.datasetKind === "police" && attempt.queryType !== "discovery");
-  const serviceAttempts = result.queryAttempts.filter((attempt) => attempt.datasetKind === "service311" && attempt.queryType !== "discovery");
-  const parcelAttempts = result.queryAttempts.filter((attempt) => attempt.datasetKind === "parcel" && attempt.queryType !== "discovery");
+  const police = result.queryAttempts.find((a) => a.datasetKind === "police");
+  assert.equal(police?.matched, 1500, "Expected every police row across pages (no 250-row cap).");
+  assert.equal(police?.expected, 1500);
+  assert.equal(police?.complete, true);
+  const policePages = calls.filter((c) => c.includes("/resource/qv6i-rri7.json") && !decodeURIComponent(c).includes("count(*)"));
+  assert.equal(policePages.length, 2, "Expected two 1,000-row pages for 1,500 rows.");
+  assert.ok(decodeURIComponent(policePages[0]).includes("$order=:id"), "Paging must use a stable :id order.");
 
-  assert.ok(policeAttempts.some((attempt) => attempt.matched > 0), "Expected police dataset address query to return rows.");
-  assert.ok(serviceAttempts.some((attempt) => attempt.matched > 0), "Expected 311 dataset address query to return rows.");
-  assert.ok(parcelAttempts.some((attempt) => attempt.matched > 0), "Expected parcel dataset query to return rows.");
+  const policeAttachment = result.attachments.find((a) => a.datasetId === "qv6i-rri7");
+  assert.equal(policeAttachment?.rows.length, 1500, "All police rows must be attached.");
+  assert.ok(!("ro1name" in policeAttachment.rows[0]), "Officer names must be redacted from police rows.");
+  assert.ok(String(policeAttachment.rows[0].incident_address).includes("800 block"), "Police addresses are block-level.");
+  assert.ok(/1500 of 1500 records fetched/.test(result.findingsText), "Findings must show the fetched count.");
 
-  const allQueries = [...policeAttempts, ...serviceAttempts, ...parcelAttempts].map((attempt) => attempt.query || "").join("\n");
-  assert.ok(!/2023-01-01/i.test(allQueries), "Did not expect hard-coded pre-2023 filtering in Dallas queries.");
-
-  const policeRequest = calls.find((call) => call.includes("/resource/qv6i-rri7.json")) || "";
-  const request311 = calls.find((call) => call.includes("/resource/i2q3-6wr4.json")) || "";
-  assert.ok(!decodeURIComponent(policeRequest).includes("< '2023-01-01"), "Police query URL should not include pre-2023 cutoff.");
-  assert.ok(!decodeURIComponent(request311).includes("< '2023-01-01"), "311 query URL should not include pre-2023 cutoff.");
+  const parcel = result.attachments.find((a) => a.datasetId === "y9i7-p37p");
+  assert.equal(parcel?.rows[0].taxpaname1, "OWNER LLC", "Parcel owner (public record) is kept.");
+  const permits = result.attachments.find((a) => a.datasetId === "e7gq-4sah");
+  assert.equal(permits?.rows[0].permit_number, "B", "Permits sorted by parsed date (12/29/25 is newest).");
+  assert.ok(!calls.some((c) => c.includes("i2q3-6wr4") || c.includes("hy5f-5hrv")), "Dead dataset IDs must not be queried.");
+  assert.ok(!/2023-01-01/.test(calls.map(decodeURIComponent).join("\n")), "No pre-2023 cutoff.");
+  assert.ok(result.dataGaps.some((g) => /Certificates of Occupancy returned no records/.test(g.description)), "Zero-row dataset is a visible data gap.");
 };
 
 const runGeocoderFallbackTest = async () => {

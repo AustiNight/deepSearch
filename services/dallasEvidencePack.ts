@@ -3,97 +3,14 @@ import { fetchJsonWithRetry } from "./openDataHttp";
 import { getOpenDataConfig } from "./openDataConfig";
 import { normalizeAddressVariants } from "./addressNormalization";
 import { addressToGeometry } from "./openDataGeocoding";
-import { buildSocrataSodaEndpoint, planSocrataDiscoveryQuery } from "./socrataRagPlanner";
-import { recordRagOutcome } from "./ragTelemetry";
-import {
-  readDallasSchemaCache,
-  writeDallasSchemaCache,
-  type DallasSchemaCacheRecord
-} from "./storagePolicy";
+import { socrataFetchAll, formatFetchCount } from "./openDataPaging";
 
-type DallasDatasetKind = "police" | "service311" | "parcel";
-
-type DallasDatasetCandidate = {
-  datasetId: string;
-  title: string;
-  description?: string;
-  resourceType?: string;
-  permalink?: string;
-};
-
-type DallasFieldMap = {
-  addressField?: string;
-  dateField?: string;
-  typeField?: string;
-  statusField?: string;
-  idField?: string;
-  geometryField?: string;
-};
-
-type DallasQueryAttempt = {
-  datasetKind: DallasDatasetKind;
-  datasetId?: string;
-  datasetTitle?: string;
-  queryType: "discovery" | "address" | "radius";
-  query: string;
-  matched: number;
-  error?: string;
-};
-
-export type DallasEvidencePackResult = {
-  findingsText: string;
-  sources: NormalizedSource[];
-  dataGaps: DataGap[];
-  queryAttempts: DallasQueryAttempt[];
-};
+// Dallas Open Data address evidence pack.
+// Every dataset is read in full (count first, then every page); the run log and the report show
+// "N of N records fetched". The newest records go into the findings text; every matching row is
+// attached to the report as a download, so nothing is sampled away.
 
 const DALLAS_PORTAL_URL = "https://www.dallasopendata.com";
-const DALLAS_SCHEMA_CACHE_TTL_MS = 1000 * 60 * 60 * 24 * 14;
-const MAX_ADDRESS_VARIANTS = 12;
-const MAX_SAMPLE_RECORDS = 3;
-const DEFAULT_RADIUS_METERS = 75;
-const DALLAS_SOCRATA_GEOMETRY_TYPE_PATTERN = /(location|point|polygon|line|geometry)/i;
-const DALLAS_SOCRATA_TEXT_TYPE_PATTERN = /(text|multiline|url|email|phone)/i;
-const DALLAS_SOCRATA_NON_TEXT_TYPE_PATTERN = /(location|point|polygon|line|geometry|number|money|percent|checkbox|calendar|date|timestamp)/i;
-
-const DATASET_CONFIG: Record<DallasDatasetKind, {
-  label: string;
-  discoveryQueries: string[];
-  fallbackIds: string[];
-  recordType: string;
-}> = {
-  police: {
-    label: "Police Incidents",
-    discoveryQueries: [
-      "Police Incidents",
-      "RMS Incidents",
-      "Incident Reports",
-      "Police Incident"
-    ],
-    fallbackIds: ["qv6i-rri7"],
-    recordType: "police_311_signals"
-  },
-  service311: {
-    label: "311 Service Requests",
-    discoveryQueries: [
-      "311 Service Requests",
-      "Service Requests",
-      "311 Requests"
-    ],
-    fallbackIds: ["i2q3-6wr4"],
-    recordType: "police_311_signals"
-  },
-  parcel: {
-    label: "Parcel Shapefile",
-    discoveryQueries: [
-      "Parcel Shapefile",
-      "Parcel",
-      "Parcels"
-    ],
-    fallbackIds: ["hy5f-5hrv"],
-    recordType: "assessor_parcel"
-  }
-};
 
 const DIRECTION_TOKENS = new Set(["N", "S", "E", "W", "NE", "NW", "SE", "SW"]);
 const STREET_SUFFIX_TOKENS = new Set([
@@ -157,6 +74,7 @@ const PII_FIELD_PATTERNS = [
   /person/i
 ];
 
+
 export const isDallasJurisdiction = (jurisdiction?: Jurisdiction) => {
   const city = (jurisdiction?.city || "").toLowerCase();
   const county = (jurisdiction?.county || "").toLowerCase();
@@ -185,13 +103,6 @@ const buildDataGap = (
   expectedSources
 });
 
-const normalizePortalUrl = (value: string) => {
-  const trimmed = value.trim();
-  if (!trimmed) return "";
-  if (/^https?:\/\//i.test(trimmed)) return trimmed.replace(/\/$/, "");
-  return `https://${trimmed}`.replace(/\/$/, "");
-};
-
 const buildSocrataHeaders = () => {
   const config = getOpenDataConfig();
   const headers: Record<string, string> = {};
@@ -199,6 +110,432 @@ const buildSocrataHeaders = () => {
     headers["X-App-Token"] = config.auth.socrataAppToken;
   }
   return headers;
+};
+
+const buildDatasetSourcePointer = (datasetId?: string, query?: string): SourcePointer[] => {
+  if (!datasetId) {
+    return [{ label: "Dallas Open Data portal", portalUrl: DALLAS_PORTAL_URL }];
+  }
+  return [{
+    label: "Dallas Open Data dataset",
+    portalUrl: DALLAS_PORTAL_URL,
+    endpoint: `${DALLAS_PORTAL_URL}/resource/${datasetId}.json`,
+    query
+  }];
+};
+
+const buildNormalizedSource = (url: string, title: string): NormalizedSource => {
+  const parsed = new URL(url);
+  const domain = parsed.hostname.replace(/^www\./i, "").toLowerCase();
+  return {
+    uri: url,
+    title,
+    domain,
+    provider: "system",
+    kind: "citation"
+  };
+};
+
+const sanitizeAddressBlock = (value: string) => {
+  const trimmed = value.trim();
+  const match = trimmed.match(/^(\d{1,5})\s+(.*)$/);
+  if (!match) return trimmed;
+  const block = Math.floor(Number(match[1]) / 100) * 100;
+  const suffix = match[2] ? ` ${match[2].trim()}` : "";
+  if (!Number.isFinite(block)) return trimmed;
+  return `${block} block${suffix}`;
+};
+
+const shouldRedactField = (field: string) => PII_FIELD_PATTERNS.some((pattern) => pattern.test(field));
+
+/**
+ * Police and 311 rows describe people's calls and incidents: names and other personal fields are
+ * dropped and addresses are shown at block level. Property, permit and certificate rows are public
+ * business and property records, so they keep their names and addresses (and the report says
+ * which dataset they came from).
+ */
+const sanitizeRecord = (record: Record<string, unknown>, spec: DallasDatasetSpec) => {
+  const clean: Record<string, unknown> = {};
+  for (const field of spec.fields) {
+    if (!(field in record)) continue;
+    const value = record[field];
+    if (value === null || value === undefined || value === "") continue;
+    if (typeof value === "object") continue;
+    if (spec.personal) {
+      if (shouldRedactField(field)) continue;
+      if (typeof value === "string" && /address|location|block/i.test(field)) {
+        clean[field] = sanitizeAddressBlock(value);
+        continue;
+      }
+    }
+    clean[field] = typeof value === "string" ? value.trim() : value;
+  }
+  return clean;
+};
+
+/** Parses ISO timestamps and US "MM/DD/YY(YY)" text dates (permit issued_date is "12/29/25"). */
+export const parseDallasDate = (value: unknown): number | null => {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const text = value.trim();
+  const us = text.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})\b/);
+  if (us) {
+    let year = Number(us[3]);
+    if (us[3].length === 2) year += year >= 70 ? 1900 : 2000;
+    const t = Date.UTC(year, Number(us[1]) - 1, Number(us[2]));
+    return Number.isFinite(t) ? t : null;
+  }
+  const t = Date.parse(text.replace(" ", "T").replace(/\.\d+$/, ""));
+  return Number.isFinite(t) ? t : null;
+};
+
+type DallasDatasetKind = "police" | "service311" | "permits" | "certificates_of_occupancy" | "parcel";
+
+type DallasDatasetSpec = {
+  kind: DallasDatasetKind;
+  datasetId: string;
+  label: string;
+  recordType: string;
+  /** Columns returned (and kept) for each row. */
+  fields: string[];
+  addressField?: string;
+  dateField?: string;
+  typeField?: string;
+  /** Police / 311 rows carry personal data: redact names, block-level addresses. */
+  personal: boolean;
+  match: "address_text" | "parcel";
+};
+
+/** Current Dallas Open Data datasets (IDs and columns checked 2026-12-10). */
+export const DALLAS_DATASETS: DallasDatasetSpec[] = [
+  {
+    kind: "parcel",
+    datasetId: "y9i7-p37p",
+    label: "Tax Parcels (DCAD appraisal roll)",
+    recordType: "assessor_parcel",
+    fields: ["acct", "gis_acct", "appraisalyear", "st_num", "st_dir", "st_name", "unitid", "prop_cl", "bldg_cl", "sptbcode", "legal_1", "legal_2", "legal_3", "legal_4", "legal_5", "taxpaname1", "taxpaname2", "busname", "propnam", "area_feet", "city", "school", "totexempt", "mutiacct"],
+    personal: false,
+    match: "parcel"
+  },
+  {
+    kind: "permits",
+    datasetId: "e7gq-4sah",
+    label: "Building Permits",
+    recordType: "permits_inspections",
+    fields: ["permit_number", "permit_type", "issued_date", "street_address", "zip_code", "work_description", "land_use", "value", "area", "contractor"],
+    addressField: "street_address",
+    dateField: "issued_date",
+    typeField: "permit_type",
+    personal: false,
+    match: "address_text"
+  },
+  {
+    kind: "certificates_of_occupancy",
+    datasetId: "9qet-qt9e",
+    label: "Building Inspection Certificates of Occupancy",
+    recordType: "permits_inspections",
+    fields: ["co", "business_name", "address", "zip_code", "land_use", "occupancy", "type_of_co", "date_issued", "date_approved", "sq_ft", "code_district"],
+    addressField: "address",
+    dateField: "date_issued",
+    typeField: "land_use",
+    personal: false,
+    match: "address_text"
+  },
+  {
+    kind: "service311",
+    datasetId: "d7e7-envw",
+    label: "311 Service Requests (Oct 2020 to present)",
+    recordType: "police_311_signals",
+    fields: ["service_request_number", "address", "department", "service_request_type", "status", "created_date", "closed_date", "outcome", "priority"],
+    addressField: "address",
+    dateField: "created_date",
+    typeField: "service_request_type",
+    personal: true,
+    match: "address_text"
+  },
+  {
+    kind: "police",
+    datasetId: "qv6i-rri7",
+    label: "Police Incidents",
+    recordType: "police_311_signals",
+    fields: ["incidentnum", "incident_address", "offincident", "premise", "date1", "reporteddate", "status", "ucr_disp", "division", "beat"],
+    addressField: "incident_address",
+    dateField: "date1",
+    typeField: "offincident",
+    personal: true,
+    match: "address_text"
+  }
+];
+
+export type DallasQueryAttempt = {
+  datasetKind: DallasDatasetKind;
+  datasetId?: string;
+  datasetTitle?: string;
+  queryType: "discovery" | "address" | "street" | "parcel_point" | "parcel_address" | "metadata";
+  query: string;
+  matched: number;
+  expected?: number;
+  complete?: boolean;
+  error?: string;
+};
+
+export type OpenDataAttachment = {
+  name: string;
+  datasetId: string;
+  sourceUrl: string;
+  query: string;
+  expected?: number;
+  fetched: number;
+  datasetUpdatedAt?: string;
+  rows: Array<Record<string, unknown>>;
+};
+
+export type DallasEvidencePackResult = {
+  findingsText: string;
+  sources: NormalizedSource[];
+  dataGaps: DataGap[];
+  queryAttempts: DallasQueryAttempt[];
+  attachments: OpenDataAttachment[];
+};
+
+const escapeSoql = (value: string) => value.toUpperCase().replace(/'/g, "''").replace(/[%_]/g, "");
+
+const buildAddressWhere = (field: string, variants: string[]) => {
+  const clauses = uniqueStrings(variants).map((variant) => `upper(${field}) like '%${escapeSoql(variant)}%'`);
+  if (clauses.length === 0) return "";
+  return clauses.length === 1 ? clauses[0] : `(${clauses.join(" OR ")})`;
+};
+
+const uniqueStrings = (values: string[]) => Array.from(new Set(values.map((v) => v.trim()).filter(Boolean)));
+
+/** Address variants that still carry the house number (an address match, not a whole street). */
+const numberedVariants = (variants: string[]) => variants.filter((v) => /^\d+\s+\S/.test(v));
+
+const countBy = (rows: Array<Record<string, unknown>>, key: (row: Record<string, unknown>) => string | null) => {
+  const counts = new Map<string, number>();
+  rows.forEach((row) => {
+    const k = key(row);
+    if (!k) return;
+    counts.set(k, (counts.get(k) || 0) + 1);
+  });
+  return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+};
+
+/** How many of the newest records are written into the findings text in full. All rows are attached. */
+const RECORDS_IN_TEXT = 25;
+
+const formatRecord = (record: Record<string, unknown>) =>
+  Object.entries(record).map(([key, value]) => `${key}: ${value}`).join(" | ");
+
+const summarizeDataset = (input: {
+  spec: DallasDatasetSpec;
+  rows: Array<Record<string, unknown>>;
+  expected?: number;
+  queryNote: string;
+  sourceUrl: string;
+  datasetUpdatedAt?: string;
+}) => {
+  const { spec, rows } = input;
+  const countText = formatFetchCount({ fetched: rows.length, expected: input.expected, complete: input.expected === undefined || rows.length === input.expected });
+  const updated = input.datasetUpdatedAt ? `, dataset last updated ${input.datasetUpdatedAt}` : "";
+  const head = `${spec.label} (${spec.datasetId}${updated}): ${countText}. Query: ${input.queryNote}. Source: ${input.sourceUrl}`;
+  if (rows.length === 0) return `${head}\nNo matching records.`;
+  const lines = [head];
+  if (spec.dateField) {
+    const byYear = countBy(rows, (row) => {
+      const t = parseDallasDate(row[spec.dateField!]);
+      return t === null ? "undated" : String(new Date(t).getUTCFullYear());
+    }).sort((a, b) => b[0].localeCompare(a[0]));
+    lines.push(`By year: ${byYear.map(([k, v]) => `${k}: ${v}`).join(", ")}`);
+  }
+  if (spec.typeField) {
+    const byType = countBy(rows, (row) => (row[spec.typeField!] ? String(row[spec.typeField!]) : null));
+    lines.push(`By ${spec.typeField} (all ${byType.length} values): ${byType.map(([k, v]) => `${k}: ${v}`).join("; ")}`);
+  }
+  const shown = rows.slice(0, RECORDS_IN_TEXT);
+  lines.push(rows.length > shown.length
+    ? `Newest ${shown.length} of ${rows.length} records (all ${rows.length} are attached to the report as a download):`
+    : `All ${rows.length} records:`);
+  shown.forEach((row) => lines.push(`- ${formatRecord(row)}`));
+  return lines.join("\n");
+};
+
+const fetchMetadata = async (datasetId: string) => {
+  const url = `${DALLAS_PORTAL_URL}/api/views/${datasetId}.json`;
+  return fetchJsonWithRetry<any>(url, { headers: buildSocrataHeaders(), retries: 1, minDelayMs: 200 }, {
+    portalType: "socrata",
+    portalUrl: DALLAS_PORTAL_URL
+  });
+};
+
+/** When a known dataset ID stops working, look for its replacement so the data gap can name it. */
+const findReplacementCandidates = async (label: string) => {
+  const url = `https://api.us.socrata.com/api/catalog/v1?domains=www.dallasopendata.com&only=dataset&q=${encodeURIComponent(label)}`;
+  const response = await fetchJsonWithRetry<any>(url, { retries: 1, minDelayMs: 200 }, { portalType: "socrata", portalUrl: DALLAS_PORTAL_URL });
+  const results = response.ok && Array.isArray(response.data?.results) ? response.data.results : [];
+  return results
+    .map((entry: any) => entry?.resource)
+    .filter((resource: any) => resource?.id && resource?.name)
+    .map((resource: any) => `${resource.name} (${resource.id}, updated ${String(resource.data_updated_at || "?").slice(0, 10)})`);
+};
+
+const toIsoDate = (epochSeconds: unknown) => {
+  const n = Number(epochSeconds);
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return new Date(n * 1000).toISOString().slice(0, 10);
+};
+
+const queryParcelDataset = async (
+  spec: DallasDatasetSpec,
+  address: string,
+  point: { lat: number; lon: number } | undefined,
+  attempts: DallasQueryAttempt[]
+) => {
+  const headers = buildSocrataHeaders();
+  const select = spec.fields.join(",");
+  if (point) {
+    const where = `intersects(the_geom, 'POINT (${point.lon} ${point.lat})')`;
+    const result = await socrataFetchAll<Record<string, unknown>>({ portalUrl: DALLAS_PORTAL_URL, datasetId: spec.datasetId, where, select, headers });
+    attempts.push({ datasetKind: spec.kind, datasetId: spec.datasetId, datasetTitle: spec.label, queryType: "parcel_point", query: where, matched: result.fetched, expected: result.expected, complete: result.complete, error: result.errors.join("; ") || undefined });
+    if (result.fetched > 0) return { result, queryNote: `parcel containing the geocoded point (${where})` };
+  }
+  const street = stripUnit(String(address.split(",")[0] || ""));
+  const tokens = normalizeAddressForQuery(street).split(" ").filter(Boolean);
+  if (tokens.length >= 2 && /^\d+$/.test(tokens[0])) {
+    let nameTokens = tokens.slice(1);
+    if (nameTokens.length > 1 && DIRECTION_TOKENS.has(nameTokens[0])) nameTokens = nameTokens.slice(1);
+    if (nameTokens.length > 1 && STREET_SUFFIX_TOKENS.has(nameTokens[nameTokens.length - 1])) nameTokens = nameTokens.slice(0, -1);
+    const where = `st_num='${escapeSoql(tokens[0])}' AND upper(st_name) like '${escapeSoql(nameTokens.join(" "))}%'`;
+    const result = await socrataFetchAll<Record<string, unknown>>({ portalUrl: DALLAS_PORTAL_URL, datasetId: spec.datasetId, where, select, headers });
+    attempts.push({ datasetKind: spec.kind, datasetId: spec.datasetId, datasetTitle: spec.label, queryType: "parcel_address", query: where, matched: result.fetched, expected: result.expected, complete: result.complete, error: result.errors.join("; ") || undefined });
+    return { result, queryNote: `situs address match (${where})` };
+  }
+  return null;
+};
+
+const queryAddressDataset = async (
+  spec: DallasDatasetSpec,
+  variants: string[],
+  attempts: DallasQueryAttempt[]
+) => {
+  const headers = buildSocrataHeaders();
+  const select = spec.fields.join(",");
+  const numbered = numberedVariants(variants);
+  if (spec.addressField && numbered.length > 0) {
+    const where = buildAddressWhere(spec.addressField, numbered);
+    const result = await socrataFetchAll<Record<string, unknown>>({ portalUrl: DALLAS_PORTAL_URL, datasetId: spec.datasetId, where, select, headers });
+    attempts.push({ datasetKind: spec.kind, datasetId: spec.datasetId, datasetTitle: spec.label, queryType: "address", query: where, matched: result.fetched, expected: result.expected, complete: result.complete, error: result.errors.join("; ") || undefined });
+    return { result, queryNote: `address match (${where})` };
+  }
+  return null;
+};
+
+export const runDallasEvidencePack = async (input: {
+  address: string;
+  jurisdiction?: Jurisdiction;
+  log?: (message: string) => void;
+}): Promise<DallasEvidencePackResult> => {
+  const dataGaps: DataGap[] = [];
+  const sources: NormalizedSource[] = [];
+  const queryAttempts: DallasQueryAttempt[] = [];
+  const attachments: OpenDataAttachment[] = [];
+  const log = input.log || (() => {});
+
+  if (!isDallasJurisdiction(input.jurisdiction)) {
+    return { findingsText: "", sources, dataGaps, queryAttempts, attachments };
+  }
+
+  const addressVariants = buildDallasAddressVariants(input.address);
+  const { geocode, attempts: geocodeAttempts } = await addressToGeometry({ address: input.address, jurisdiction: input.jurisdiction });
+  (geocodeAttempts || []).forEach((attempt) => log(`Geocoder ${attempt.provider}: ${attempt.outcome}${attempt.detail ? ` (${attempt.detail})` : ""}`));
+  const geocodePoint = geocode?.point;
+  const summaries: string[] = [];
+  if (geocode) {
+    summaries.push(`Geocoded by ${geocode.provider}: ${geocode.normalizedAddress} at ${geocode.point.lat.toFixed(6)}, ${geocode.point.lon.toFixed(6)}${geocode.attribution ? ` (${geocode.attribution})` : ""}.`);
+  } else {
+    summaries.push("Geocoding failed for this address (every geocoder was tried; see the run log), so point-based parcel matching was not possible.");
+  }
+
+  for (const spec of DALLAS_DATASETS) {
+    const meta = await fetchMetadata(spec.datasetId);
+    const datasetUrl = `${DALLAS_PORTAL_URL}/d/${spec.datasetId}`;
+    if (!meta.ok || !meta.data || !Array.isArray(meta.data.columns)) {
+      const replacements = await findReplacementCandidates(spec.label).catch(() => [] as string[]);
+      const reason = `Dataset ${spec.datasetId} metadata fetch failed (${"error" in meta ? meta.error : "no columns"}).`
+        + (replacements.length > 0 ? ` Current catalog matches: ${replacements.join("; ")}.` : "");
+      queryAttempts.push({ datasetKind: spec.kind, datasetId: spec.datasetId, datasetTitle: spec.label, queryType: "metadata", query: spec.datasetId, matched: 0, error: reason });
+      dataGaps.push(buildDataGap(`${spec.label} (${spec.datasetId}) could not be read from Dallas Open Data.`, reason, "unavailable", spec.recordType, buildDatasetSourcePointer(spec.datasetId)));
+      log(`DATASET UNAVAILABLE: ${spec.label} (${spec.datasetId}). ${reason}`);
+      continue;
+    }
+    const columns = new Set<string>(meta.data.columns.map((c: any) => String(c?.fieldName || "")));
+    const missingColumns = spec.fields.filter((f) => !columns.has(f));
+    if (missingColumns.length > 0) {
+      log(`SCHEMA CHANGE: ${spec.label} (${spec.datasetId}) no longer has columns ${missingColumns.join(", ")}; they are left out of the query.`);
+      dataGaps.push(buildDataGap(`${spec.label} schema changed.`, `Missing columns: ${missingColumns.join(", ")}.`, "stale", spec.recordType, buildDatasetSourcePointer(spec.datasetId)));
+    }
+    const liveSpec: DallasDatasetSpec = { ...spec, fields: spec.fields.filter((f) => columns.has(f)) };
+    const datasetUpdatedAt = toIsoDate(meta.data.rowsUpdatedAt);
+
+    const outcome = liveSpec.match === "parcel"
+      ? await queryParcelDataset(liveSpec, input.address, geocodePoint, queryAttempts)
+      : await queryAddressDataset(liveSpec, addressVariants, queryAttempts);
+    if (!outcome) {
+      dataGaps.push(buildDataGap(`${spec.label}: the address has no house number to match on.`, "No numbered address variant.", "missing", spec.recordType, buildDatasetSourcePointer(spec.datasetId)));
+      continue;
+    }
+    const { result, queryNote } = outcome;
+    if (result.errors.length > 0) {
+      log(`${spec.label} (${spec.datasetId}): ${result.errors.join("; ")}`);
+      dataGaps.push(buildDataGap(
+        `${spec.label} (${spec.datasetId}) query was not complete.`,
+        result.errors.join("; "),
+        result.fetched > 0 ? "stale" : "unavailable",
+        spec.recordType,
+        buildDatasetSourcePointer(spec.datasetId, queryNote)
+      ));
+    }
+    log(`${spec.label} (${spec.datasetId}): ${formatFetchCount(result)} in ${result.pages} page(s).`);
+
+    const rows = result.rows
+      .map((row) => sanitizeRecord(row, liveSpec))
+      .filter((row) => Object.keys(row).length > 0);
+    if (liveSpec.dateField) {
+      rows.sort((a, b) => (parseDallasDate(b[liveSpec.dateField!]) ?? -Infinity) - (parseDallasDate(a[liveSpec.dateField!]) ?? -Infinity));
+    }
+    if (rows.length === 0 && result.errors.length === 0) {
+      dataGaps.push(buildDataGap(
+        `${spec.label} returned no records for this address.`,
+        `Query returned 0 rows (server count ${result.expected ?? "unknown"}). Zero rows means no matching record, not proof of absence.`,
+        "missing",
+        spec.recordType,
+        buildDatasetSourcePointer(spec.datasetId, queryNote)
+      ));
+    }
+    const sourceUrl = result.requestUrls[1] || result.requestUrls[0] || datasetUrl;
+    summaries.push(summarizeDataset({ spec: liveSpec, rows, expected: result.expected, queryNote, sourceUrl: datasetUrl, datasetUpdatedAt }));
+    sources.push(buildNormalizedSource(datasetUrl, `Dallas Open Data: ${spec.label}`));
+    if (rows.length > 0) {
+      attachments.push({
+        name: `Dallas Open Data - ${spec.label}`,
+        datasetId: spec.datasetId,
+        sourceUrl,
+        query: queryNote,
+        expected: result.expected,
+        fetched: rows.length,
+        datasetUpdatedAt,
+        rows
+      });
+    }
+  }
+
+  const dedupedSources = Array.from(new Map(sources.map((source) => [source.uri, source])).values());
+  const findingsText = [
+    "Dallas Open Data evidence. Police and 311 rows have names removed and block-level addresses; property, permit and certificate rows are public records shown as published.",
+    ...summaries,
+    "Counts are complete record counts from each dataset (every page was fetched). Zero results mean the query returned no rows, not a guarantee of absence."
+  ].join("\n\n");
+
+  return { findingsText, sources: dedupedSources, dataGaps, queryAttempts, attachments };
 };
 
 const normalizeAddressForQuery = (value: string) =>
@@ -258,673 +595,8 @@ export const buildDallasAddressVariants = (address: string): string[] => {
     }
   }
 
-  return Array.from(variants)
-    .filter(Boolean)
-    .slice(0, MAX_ADDRESS_VARIANTS);
+  return Array.from(variants).filter(Boolean);
 };
 
-const buildRelaxedDallasAddressVariants = (variants: string[]): string[] => {
-  const relaxed = new Set<string>();
-  variants.forEach((variant) => {
-    const tokens = String(variant || "").split(" ").filter(Boolean);
-    if (tokens.length <= 2) return;
-    const withoutNumber = /^\d+$/.test(tokens[0]) ? tokens.slice(1) : tokens;
-    if (withoutNumber.length >= 2) relaxed.add(withoutNumber.join(" "));
-    if (withoutNumber.length >= 3 && STREET_SUFFIX_TOKENS.has(withoutNumber[withoutNumber.length - 1])) {
-      relaxed.add(withoutNumber.slice(0, -1).join(" "));
-    }
-    if (withoutNumber.length >= 3 && DIRECTION_TOKENS.has(withoutNumber[0])) {
-      relaxed.add(withoutNumber.slice(1).join(" "));
-    }
-  });
-  return Array.from(relaxed).filter(Boolean).slice(0, 6);
-};
 
-const buildSchemaHash = (fields: Array<{ name: string; type?: string }>) =>
-  fields.map((field) => `${field.name}:${field.type || ""}`).join("|").toLowerCase();
 
-const isDallasTextField = (field: { name: string; type?: string }) => {
-  const type = (field.type || "").toLowerCase();
-  if (type && DALLAS_SOCRATA_NON_TEXT_TYPE_PATTERN.test(type)) {
-    return false;
-  }
-  if (type && DALLAS_SOCRATA_TEXT_TYPE_PATTERN.test(type)) {
-    return true;
-  }
-  return !/^(location|the_geom|geom)$/i.test(field.name);
-};
-
-const fieldScore = (field: string, patterns: Array<{ pattern: RegExp; score: number }>) => {
-  for (const entry of patterns) {
-    if (entry.pattern.test(field)) return entry.score;
-  }
-  return 0;
-};
-
-const inferFieldMap = (fields: Array<{ name: string; type?: string }>, kind: DallasDatasetKind): DallasFieldMap => {
-  const normalized = fields.map((field) => ({ ...field, key: field.name.toLowerCase() }));
-  const addressPatterns: Array<{ pattern: RegExp; score: number }> = kind === "parcel"
-    ? [
-        { pattern: /(situs|site_?address|property_?address|address)/i, score: 5 },
-        { pattern: /(location|loc_)/i, score: 3 },
-        { pattern: /(block)/i, score: 2 }
-      ]
-    : [
-        { pattern: /(full_?address|street_?address|incident_?address|address)/i, score: 5 },
-        { pattern: /(location|loc_)/i, score: 3 },
-        { pattern: /(block)/i, score: 2 }
-      ];
-  const datePatterns: Array<{ pattern: RegExp; score: number }> = [
-    { pattern: /(incident|reported|report|created|request|call|occur).*date/i, score: 5 },
-    { pattern: /(date|time|timestamp)/i, score: 3 }
-  ];
-  const typePatterns: Array<{ pattern: RegExp; score: number }> = kind === "service311"
-    ? [
-        { pattern: /(service_?request_?type|request_?type|case_?type|problem_?type|complaint_?type|category)/i, score: 5 },
-        { pattern: /(service|type|issue|description)/i, score: 3 }
-      ]
-    : [
-        { pattern: /(offense|crime|incident_?type|ucr|classification)/i, score: 5 },
-        { pattern: /(type|description)/i, score: 3 }
-      ];
-  const statusPatterns: Array<{ pattern: RegExp; score: number }> = [
-    { pattern: /(status|case_?status|disposition)/i, score: 4 }
-  ];
-  const idPatterns: Array<{ pattern: RegExp; score: number }> = kind === "parcel"
-    ? [
-        { pattern: /(parcel_?id|parcelid|apn|pin)/i, score: 5 },
-        { pattern: /(account|acct|taxroll)_?id/i, score: 4 },
-        { pattern: /(^id$|_id$)/i, score: 2 }
-      ]
-    : [
-        { pattern: /(incident|case|service_?request|request)_?id/i, score: 5 },
-        { pattern: /(incident|case|service_?request|request)_?number/i, score: 4 },
-        { pattern: /(^id$|_id$)/i, score: 2 }
-      ];
-
-  const pickBest = (patterns: Array<{ pattern: RegExp; score: number }>, options?: { requireText?: boolean }) => {
-    let best: { name: string; score: number } | null = null;
-    normalized.forEach((field) => {
-      if (options?.requireText && !isDallasTextField(field)) return;
-      const score = fieldScore(field.key, patterns);
-      if (score <= 0) return;
-      if (!best || score > best.score) best = { name: field.name, score };
-    });
-    return best?.name;
-  };
-
-  const geometryField = normalized.find((field) => DALLAS_SOCRATA_GEOMETRY_TYPE_PATTERN.test(field.type || ""))?.name;
-
-  return {
-    addressField: pickBest(addressPatterns, { requireText: true }),
-    dateField: pickBest(datePatterns),
-    typeField: pickBest(typePatterns),
-    statusField: pickBest(statusPatterns),
-    idField: pickBest(idPatterns),
-    geometryField
-  };
-};
-
-const isTabularMeta = (meta: any) => {
-  const viewType = String(meta?.viewType || meta?.view_type || "").toLowerCase();
-  const displayType = String(meta?.displayType || meta?.display_type || "").toLowerCase();
-  if (displayType.includes("map")) return false;
-  if (viewType.includes("map")) return false;
-  return true;
-};
-
-const requiresAuthMeta = (meta: any) => {
-  if (!meta) return false;
-  const access = String(meta?.accessLevel || meta?.access_level || meta?.access || "").toLowerCase();
-  if (access.includes("private") || access.includes("restricted") || access.includes("non-public")) return true;
-  if (meta?.private === true) return true;
-  const publicationStage = String(meta?.publicationStage || meta?.publication_stage || "").toLowerCase();
-  if (publicationStage && publicationStage !== "published") return true;
-  const approval = String(meta?.approvalStatus || meta?.approval_status || meta?.state || "").toLowerCase();
-  if (approval && approval !== "approved") return true;
-  return false;
-};
-
-const buildDatasetSourcePointer = (portalUrl: string, datasetId?: string, query?: string): SourcePointer[] => {
-  if (!datasetId) {
-    return [{ label: "Dallas Open Data portal", portalUrl }];
-  }
-  return [{
-    label: "Dallas Open Data dataset",
-    portalUrl,
-    endpoint: `${portalUrl}/resource/${datasetId}.json`,
-    query
-  }];
-};
-
-const buildNormalizedSource = (url: string, title: string): NormalizedSource => {
-  const parsed = new URL(url);
-  const domain = parsed.hostname.replace(/^www\./i, "").toLowerCase();
-  return {
-    uri: url,
-    title,
-    domain,
-    provider: "system",
-    kind: "citation"
-  };
-};
-
-const sanitizeAddressBlock = (value: string) => {
-  const trimmed = value.trim();
-  const match = trimmed.match(/^(\d{1,5})\s+(.*)$/);
-  if (!match) return trimmed;
-  const block = Math.floor(Number(match[1]) / 100) * 100;
-  const suffix = match[2] ? ` ${match[2].trim()}` : "";
-  if (!Number.isFinite(block)) return trimmed;
-  return `${block} block${suffix}`;
-};
-
-const shouldRedactField = (field: string) => PII_FIELD_PATTERNS.some((pattern) => pattern.test(field));
-
-const redactValue = (field: string, value: unknown) => {
-  if (value === null || value === undefined) return undefined;
-  if (shouldRedactField(field)) return undefined;
-  if (typeof value === "string") {
-    if (/address|location|block/i.test(field)) return sanitizeAddressBlock(value);
-    return value.trim();
-  }
-  if (typeof value === "number" || typeof value === "boolean") return value;
-  return undefined;
-};
-
-const summarizeRecords = (datasetLabel: string, datasetId: string, records: Array<Record<string, unknown>>, queryNote: string) => {
-  if (records.length === 0) {
-    return `${datasetLabel} (${datasetId}): query returned 0 records. ${queryNote}`;
-  }
-  const lines: string[] = [];
-  const sample = records.slice(0, MAX_SAMPLE_RECORDS);
-  sample.forEach((record) => {
-    const parts = Object.entries(record)
-      .filter(([, value]) => value !== undefined && value !== null && value !== "")
-      .map(([key, value]) => `${key}: ${value}`);
-    if (parts.length > 0) {
-      lines.push(`- ${parts.join(" | ")}`);
-    }
-  });
-  const head = `${datasetLabel} (${datasetId}): ${records.length} records matched. ${queryNote}`;
-  return [head, ...lines].join("\n");
-};
-
-const fetchSocrataSearch = async (portalUrl: string, query: string, limit = 8) => {
-  const plan = planSocrataDiscoveryQuery({ portalUrl, query, limit });
-  const response = await fetchJsonWithRetry<any>(plan.endpoint, { retries: 1, minDelayMs: 200 }, { portalType: "socrata", portalUrl });
-  if (plan.ragUsageId) {
-    const results = Array.isArray(response.data?.results) ? response.data.results : [];
-    recordRagOutcome(plan.ragUsageId, results.length > 0);
-  }
-  return response;
-};
-
-const fetchSocrataMetadata = async (portalUrl: string, datasetId: string) => {
-  const headers = buildSocrataHeaders();
-  const url = `${portalUrl}/api/views/${datasetId}.json`;
-  return fetchJsonWithRetry<any>(url, { headers, retries: 1, minDelayMs: 200 }, { portalType: "socrata", portalUrl });
-};
-
-const fetchSocrataRows = async (portalUrl: string, datasetId: string, params: URLSearchParams) => {
-  const headers = buildSocrataHeaders();
-  const config = getOpenDataConfig();
-  const primaryPlan = buildSocrataSodaEndpoint({
-    portalUrl,
-    datasetId,
-    preferV3: config.featureFlags?.socrataPreferV3 === true,
-    hasAppToken: Boolean(config.auth.socrataAppToken),
-    params
-  });
-  const fallbackPlan = primaryPlan.version === "3.0"
-    ? buildSocrataSodaEndpoint({
-        portalUrl,
-        datasetId,
-        preferV3: false,
-        hasAppToken: Boolean(config.auth.socrataAppToken),
-        params
-      })
-    : null;
-  const plans = fallbackPlan ? [primaryPlan, fallbackPlan] : [primaryPlan];
-  let lastResponse: any = null;
-
-  for (let i = 0; i < plans.length; i += 1) {
-    const sodaPlan = plans[i];
-    const response = await fetchJsonWithRetry<any>(sodaPlan.url, { headers, retries: 1, minDelayMs: 200 }, { portalType: "socrata", portalUrl });
-    lastResponse = response;
-    const rows = Array.isArray(response.data)
-      ? response.data
-      : (Array.isArray((response.data as any)?.data) ? (response.data as any).data : null);
-    const success = response.ok && Array.isArray(rows);
-    if (sodaPlan.ragUsageId) {
-      recordRagOutcome(sodaPlan.ragUsageId, success && rows.length > 0);
-    }
-    if (success) {
-      return { ...response, data: rows };
-    }
-    if (i < plans.length - 1) continue;
-  }
-  return lastResponse || { ok: false, status: 0, data: null, error: "query failed", headers: new Headers() };
-};
-
-const filterTabularCandidates = (results: any[]): DallasDatasetCandidate[] => {
-  const candidates: DallasDatasetCandidate[] = [];
-  results.forEach((entry) => {
-    const resource = entry?.resource || entry;
-    const datasetId = resource?.id || entry?.id;
-    const title = resource?.name || entry?.name || entry?.title;
-    if (!datasetId || !title) return;
-    const resourceType = String(resource?.type || "").toLowerCase();
-    if (resourceType && (resourceType.includes("map") || resourceType.includes("chart") || resourceType.includes("filter"))) {
-      return;
-    }
-    candidates.push({
-      datasetId,
-      title,
-      description: resource?.description || entry?.description,
-      resourceType,
-      permalink: entry?.permalink || resource?.permalink || entry?.link
-    });
-  });
-  return candidates;
-};
-
-const scoreCandidate = (candidate: DallasDatasetCandidate, keywords: string[]) => {
-  const text = `${candidate.title} ${candidate.description || ""}`.toLowerCase();
-  let score = 0;
-  keywords.forEach((keyword) => {
-    if (text.includes(keyword)) score += 3;
-  });
-  if (candidate.resourceType && candidate.resourceType.includes("dataset")) score += 2;
-  return score;
-};
-
-const sanitizeRecordSet = (records: any[], fieldMap: DallasFieldMap) => {
-  const allowedFields = [
-    fieldMap.idField,
-    fieldMap.dateField,
-    fieldMap.typeField,
-    fieldMap.statusField,
-    fieldMap.addressField
-  ].filter(Boolean) as string[];
-  return records.map((record) => {
-    const clean: Record<string, unknown> = {};
-    allowedFields.forEach((field) => {
-      if (!(field in record)) return;
-      const value = redactValue(field, record[field]);
-      if (value !== undefined && value !== null && value !== "") {
-        clean[field] = value;
-      }
-    });
-    return clean;
-  }).filter((record) => Object.keys(record).length > 0);
-};
-
-const buildWhereAddressClause = (field: string, variants: string[]) => {
-  const sanitized = variants
-    .map((variant) => variant.toUpperCase().replace(/[%_]/g, "").replace(/'/g, "''"))
-    .filter(Boolean)
-    .map((variant) => `UPPER(${field}) LIKE '%${variant}%'`);
-  if (sanitized.length === 0) return "";
-  if (sanitized.length === 1) return sanitized[0];
-  return `(${sanitized.join(" OR ")})`;
-};
-
-const buildWhereRadiusClause = (field: string, point: { lat: number; lon: number }, radius: number) =>
-  `within_circle(${field}, ${point.lat}, ${point.lon}, ${radius})`;
-
-const mergeWhereClauses = (clauses: string[]) => clauses.filter(Boolean).join(" AND ");
-
-const extractFieldsFromMeta = (meta: any): Array<{ name: string; type?: string }> => {
-  const columns = Array.isArray(meta?.columns) ? meta.columns : [];
-  return columns
-    .map((col: any) => ({
-      name: String(col?.fieldName || col?.name || "").trim(),
-      type: typeof col?.dataTypeName === "string" ? col.dataTypeName : undefined
-    }))
-    .filter((field) => field.name);
-};
-
-const resolveSchemaCacheEntry = (
-  cache: DallasSchemaCacheRecord,
-  datasetId: string,
-  portalUrl: string
-) => cache[`${portalUrl}|${datasetId}`];
-
-const saveSchemaCacheEntry = (
-  cache: DallasSchemaCacheRecord,
-  datasetId: string,
-  portalUrl: string,
-  schemaHash: string,
-  fields: Array<{ name: string; type?: string }>,
-  fieldMap: DallasFieldMap
-) => {
-  cache[`${portalUrl}|${datasetId}`] = {
-    datasetId,
-    portalUrl,
-    schemaHash,
-    fields,
-    fieldMap,
-    updatedAt: Date.now(),
-    expiresAt: Date.now() + DALLAS_SCHEMA_CACHE_TTL_MS
-  };
-};
-
-const buildDatasetUrl = (portalUrl: string, datasetId: string, permalink?: string) => {
-  if (permalink && permalink.startsWith("http")) return permalink;
-  return `${portalUrl}/resource/${datasetId}.json`;
-};
-
-const fetchDatasetCandidates = async (portalUrl: string, queries: string[], attempts: DallasQueryAttempt[], datasetKind: DallasDatasetKind) => {
-  const candidates: DallasDatasetCandidate[] = [];
-  for (const query of queries) {
-    const response = await fetchSocrataSearch(portalUrl, query);
-    const ok = response.ok && response.data;
-    attempts.push({
-      datasetKind,
-      queryType: "discovery",
-      query,
-      matched: ok && Array.isArray(response.data?.results) ? response.data.results.length : 0,
-      error: response.ok ? undefined : ("error" in response ? response.error : undefined)
-    });
-    if (!ok) continue;
-    const results = Array.isArray(response.data?.results) ? response.data.results : [];
-    candidates.push(...filterTabularCandidates(results));
-  }
-  return candidates;
-};
-
-const resolveDatasetCandidates = async (
-  portalUrl: string,
-  kind: DallasDatasetKind,
-  attempts: DallasQueryAttempt[]
-) => {
-  const config = DATASET_CONFIG[kind];
-  const rawCandidates = await fetchDatasetCandidates(portalUrl, config.discoveryQueries, attempts, kind);
-  const seen = new Map<string, DallasDatasetCandidate>();
-  rawCandidates.forEach((candidate) => {
-    if (!seen.has(candidate.datasetId)) {
-      seen.set(candidate.datasetId, candidate);
-    }
-  });
-  const candidates = Array.from(seen.values());
-  const keywords = config.label.toLowerCase().split(/\s+/).filter(Boolean);
-  const ranked = candidates
-    .map((candidate) => ({ candidate, score: scoreCandidate(candidate, keywords) }))
-    .sort((a, b) => b.score - a.score)
-    .map((entry) => entry.candidate);
-  const fallbackId = config.fallbackIds[0];
-  if (fallbackId && !ranked.some((entry) => entry.datasetId === fallbackId)) {
-    ranked.push({ datasetId: fallbackId, title: config.label });
-  }
-  return ranked;
-};
-
-const queryDataset = async (
-  portalUrl: string,
-  dataset: DallasDatasetCandidate,
-  kind: DallasDatasetKind,
-  fieldMap: DallasFieldMap,
-  addressVariants: string[],
-  attempts: DallasQueryAttempt[],
-  geocodePoint?: { lat: number; lon: number }
-) => {
-  const selectFields = [
-    fieldMap.idField,
-    fieldMap.dateField,
-    fieldMap.typeField,
-    fieldMap.statusField,
-    fieldMap.addressField
-  ].filter(Boolean) as string[];
-
-  const queryNote = "address variant query";
-  if (fieldMap.addressField && addressVariants.length > 0) {
-    const whereClause = mergeWhereClauses([
-      buildWhereAddressClause(fieldMap.addressField, addressVariants)
-    ]);
-    const params = new URLSearchParams();
-    if (selectFields.length > 0) params.set("$select", selectFields.join(","));
-    if (whereClause) params.set("$where", whereClause);
-    params.set("$limit", String(250));
-    if (fieldMap.dateField) params.set("$order", `${fieldMap.dateField} DESC`);
-
-    const response = await fetchSocrataRows(portalUrl, dataset.datasetId, params);
-    const rows = response.ok && Array.isArray(response.data) ? response.data : [];
-    attempts.push({
-      datasetKind: kind,
-      datasetId: dataset.datasetId,
-      datasetTitle: dataset.title,
-      queryType: "address",
-      query: whereClause || queryNote,
-      matched: rows.length,
-      error: response.ok ? undefined : ("error" in response ? response.error : undefined)
-    });
-    if (rows.length > 0) return { rows, queryNote };
-
-    if (kind !== "parcel") {
-      const relaxedVariants = buildRelaxedDallasAddressVariants(addressVariants);
-      if (relaxedVariants.length > 0) {
-        const relaxedWhere = buildWhereAddressClause(fieldMap.addressField, relaxedVariants);
-        if (relaxedWhere) {
-          const relaxedParams = new URLSearchParams();
-          if (selectFields.length > 0) relaxedParams.set("$select", selectFields.join(","));
-          relaxedParams.set("$where", relaxedWhere);
-          relaxedParams.set("$limit", String(250));
-          if (fieldMap.dateField) relaxedParams.set("$order", `${fieldMap.dateField} DESC`);
-          const relaxedResponse = await fetchSocrataRows(portalUrl, dataset.datasetId, relaxedParams);
-          const relaxedRows = relaxedResponse.ok && Array.isArray(relaxedResponse.data) ? relaxedResponse.data : [];
-          attempts.push({
-            datasetKind: kind,
-            datasetId: dataset.datasetId,
-            datasetTitle: dataset.title,
-            queryType: "address",
-            query: relaxedWhere,
-            matched: relaxedRows.length,
-            error: relaxedResponse.ok ? undefined : ("error" in relaxedResponse ? relaxedResponse.error : undefined)
-          });
-          if (relaxedRows.length > 0) {
-            return { rows: relaxedRows, queryNote: "street-fragment address query" };
-          }
-        }
-      }
-    }
-  }
-
-  if (fieldMap.geometryField && geocodePoint) {
-    const whereClause = mergeWhereClauses([
-      buildWhereRadiusClause(fieldMap.geometryField, geocodePoint, DEFAULT_RADIUS_METERS)
-    ]);
-    const params = new URLSearchParams();
-    if (selectFields.length > 0) params.set("$select", selectFields.join(","));
-    if (whereClause) params.set("$where", whereClause);
-    params.set("$limit", String(250));
-    if (fieldMap.dateField) params.set("$order", `${fieldMap.dateField} DESC`);
-
-    const response = await fetchSocrataRows(portalUrl, dataset.datasetId, params);
-    const rows = response.ok && Array.isArray(response.data) ? response.data : [];
-    attempts.push({
-      datasetKind: kind,
-      datasetId: dataset.datasetId,
-      datasetTitle: dataset.title,
-      queryType: "radius",
-      query: whereClause || "radius query",
-      matched: rows.length,
-      error: response.ok ? undefined : ("error" in response ? response.error : undefined)
-    });
-    if (rows.length > 0) return { rows, queryNote: "radius query" };
-  }
-
-  return { rows: [], queryNote };
-};
-
-export const runDallasEvidencePack = async (input: {
-  address: string;
-  jurisdiction?: Jurisdiction;
-}): Promise<DallasEvidencePackResult> => {
-  const portalUrl = normalizePortalUrl(DALLAS_PORTAL_URL);
-  const dataGaps: DataGap[] = [];
-  const sources: NormalizedSource[] = [];
-  const queryAttempts: DallasQueryAttempt[] = [];
-  let findingsText = "";
-
-  if (!isDallasJurisdiction(input.jurisdiction)) {
-    return { findingsText, sources, dataGaps, queryAttempts };
-  }
-
-  const addressVariants = buildDallasAddressVariants(input.address);
-  const { geocode } = await addressToGeometry({ address: input.address, jurisdiction: input.jurisdiction });
-  const geocodePoint = geocode?.point;
-  const cache = readDallasSchemaCache();
-
-  const summaries: string[] = [];
-  const datasets: DallasDatasetKind[] = ["police", "service311", "parcel"];
-
-  for (const kind of datasets) {
-    const candidates = await resolveDatasetCandidates(portalUrl, kind, queryAttempts);
-    if (candidates.length === 0) {
-      dataGaps.push(buildDataGap(
-        `${DATASET_CONFIG[kind].label} dataset unavailable for Dallas Open Data.`,
-        "Discovery returned no datasets.",
-        "unavailable",
-        DATASET_CONFIG[kind].recordType,
-        buildDatasetSourcePointer(portalUrl)
-      ));
-      continue;
-    }
-    let anyQueryableCandidate = false;
-    let anyRowsMatched = false;
-    for (const candidate of candidates) {
-      const response = await fetchSocrataMetadata(portalUrl, candidate.datasetId);
-      if (!response.ok || !response.data) {
-        dataGaps.push(buildDataGap(
-          `${candidate.title} (${candidate.datasetId}) metadata unavailable.`,
-          ("error" in response ? response.error : undefined) || "Metadata fetch failed.",
-          "unavailable",
-          DATASET_CONFIG[kind].recordType,
-          buildDatasetSourcePointer(portalUrl, candidate.datasetId)
-        ));
-        continue;
-      }
-      if (requiresAuthMeta(response.data)) {
-        dataGaps.push(buildDataGap(
-          `${candidate.title} (${candidate.datasetId}) requires authentication or elevated access on Dallas Open Data.`,
-          "Dataset requires authentication or restricted access.",
-          "restricted",
-          DATASET_CONFIG[kind].recordType,
-          buildDatasetSourcePointer(portalUrl, candidate.datasetId)
-        ));
-        continue;
-      }
-      if (!isTabularMeta(response.data)) {
-        dataGaps.push(buildDataGap(
-          `${candidate.title} (${candidate.datasetId}) is not a tabular dataset (map or visualization).`,
-          "Dataset is not tabular; cannot query via SODA.",
-          "unavailable",
-          DATASET_CONFIG[kind].recordType,
-          buildDatasetSourcePointer(portalUrl, candidate.datasetId)
-        ));
-        continue;
-      }
-      anyQueryableCandidate = true;
-
-      const fields = extractFieldsFromMeta(response.data);
-      const schemaHash = buildSchemaHash(fields);
-      const cached = resolveSchemaCacheEntry(cache, candidate.datasetId, portalUrl);
-      let fieldMap: DallasFieldMap = cached?.schemaHash === schemaHash ? cached.fieldMap : {};
-      if (!fieldMap || Object.keys(fieldMap).length === 0) {
-        fieldMap = inferFieldMap(fields, kind);
-      }
-
-      if (cached && cached.schemaHash !== schemaHash) {
-        dataGaps.push(buildDataGap(
-          `${DATASET_CONFIG[kind].label} dataset schema drift detected.`,
-          `Schema hash changed; dataset ${candidate.datasetId} fields updated.`,
-          "stale",
-          DATASET_CONFIG[kind].recordType,
-          buildDatasetSourcePointer(portalUrl, candidate.datasetId, "schema drift detected")
-        ));
-      }
-
-      saveSchemaCacheEntry(cache, candidate.datasetId, portalUrl, schemaHash, fields, fieldMap);
-
-      if (kind !== "parcel" && !fieldMap.addressField && !(fieldMap.geometryField && geocodePoint)) {
-        dataGaps.push(buildDataGap(
-          `${DATASET_CONFIG[kind].label} dataset missing address field.`,
-          `Unable to locate address field in dataset ${candidate.datasetId}.`,
-          "missing",
-          DATASET_CONFIG[kind].recordType,
-          buildDatasetSourcePointer(portalUrl, candidate.datasetId)
-        ));
-        continue;
-      }
-
-      const { rows, queryNote } = await queryDataset(
-        portalUrl,
-        candidate,
-        kind,
-        fieldMap,
-        addressVariants,
-        queryAttempts,
-        geocodePoint
-      );
-
-      if (rows.length === 0) {
-        dataGaps.push(buildDataGap(
-          `${DATASET_CONFIG[kind].label} dataset returned no records for the address query.`,
-          `Query returned 0 rows for dataset ${candidate.datasetId}.`,
-          "missing",
-          DATASET_CONFIG[kind].recordType,
-          buildDatasetSourcePointer(portalUrl, candidate.datasetId, queryNote)
-        ));
-      } else {
-        anyRowsMatched = true;
-      }
-
-      const sanitized = sanitizeRecordSet(rows, fieldMap);
-      summaries.push(summarizeRecords(DATASET_CONFIG[kind].label, candidate.datasetId, sanitized, queryNote));
-
-      const url = buildDatasetUrl(portalUrl, candidate.datasetId, response.data?.permalink || candidate.permalink);
-      sources.push(buildNormalizedSource(url, DATASET_CONFIG[kind].label));
-    }
-
-    if (!anyQueryableCandidate) {
-      const candidateIds = candidates.map((entry) => entry.datasetId).filter(Boolean).join(", ");
-      dataGaps.push(buildDataGap(
-        `${DATASET_CONFIG[kind].label} had no queryable public datasets.`,
-        candidateIds
-          ? `All discovered candidates were restricted, unavailable, or non-tabular. Candidates: ${candidateIds}`
-          : "All discovered candidates were restricted, unavailable, or non-tabular.",
-        "restricted",
-        DATASET_CONFIG[kind].recordType,
-        buildDatasetSourcePointer(portalUrl)
-      ));
-    } else if (!anyRowsMatched) {
-      dataGaps.push(buildDataGap(
-        `${DATASET_CONFIG[kind].label} had no address-level matches across queryable datasets.`,
-        "All dataset queries returned zero rows for this address or spatial radius.",
-        "missing",
-        DATASET_CONFIG[kind].recordType,
-        buildDatasetSourcePointer(portalUrl)
-      ));
-    }
-  }
-
-  writeDallasSchemaCache(cache);
-
-  const dedupedSources = Array.from(new Map(sources.map((source) => [source.uri, source])).values());
-
-  if (summaries.length > 0) {
-    findingsText = [
-      "Dallas Open Data Evidence (PII-redacted, block-level addresses only).",
-      ...summaries,
-      "Notes: Query results use full-history address and spatial matching. Zero results mean the query returned no rows, not a guarantee of absence."
-    ].join("\n");
-  }
-
-  return {
-    findingsText,
-    sources: dedupedSources,
-    dataGaps,
-    queryAttempts
-  };
-};

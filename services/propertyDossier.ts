@@ -284,7 +284,8 @@ const toDataGapStatus = (status: PrimaryRecordCoverageStatus): DataGap["status"]
   if (status === "restricted") return "restricted";
   if (status === "missing") return "missing";
   if (status === "partial") return "conflict";
-  if (status === "unknown") return "ambiguous";
+  // "unknown" means coverage was not determined; "ambiguous" would wrongly suggest conflicting records.
+  if (status === "unknown") return "unknown";
   return "missing";
 };
 

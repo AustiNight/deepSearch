@@ -124,7 +124,6 @@ const buildBlockReasons = (dataset: OpenDatasetMetadata) => {
 
 const PARCEL_DATASET_PRIMARY_PATTERN = /parcel|assessor|appraiser|apn|pin|parcel id|tax roll|cad|cadastral|cadastre|property/i;
 const PARCEL_FIELD_PATTERN = /parcel|apn|pin|account|address|situs|site|owner|tax/i;
-const SECONDARY_RECORD_TEXT_MATCH_LIMIT = 250;
 const SECONDARY_RECORD_CITATION_LIMIT = 4;
 
 type SecondaryRecordType =
@@ -513,8 +512,7 @@ const resolveSecondaryRecordEvidence = async (input: {
         textAttempted = true;
         const textResult = await input.provider.queryByText({
           datasetId: dataset.datasetId,
-          searchText: token,
-          limit: SECONDARY_RECORD_TEXT_MATCH_LIMIT
+          searchText: token
         });
         if (Array.isArray(textResult?.errors) && textResult.errors.length > 0) {
           textErrored = true;
@@ -538,8 +536,7 @@ const resolveSecondaryRecordEvidence = async (input: {
         geometryAttempted = true;
         const geometryResult = await input.provider.queryByGeometry({
           datasetId: dataset.datasetId,
-          point: input.geocodePoint,
-          limit: SECONDARY_RECORD_TEXT_MATCH_LIMIT
+          point: input.geocodePoint
         });
         if (Array.isArray(geometryResult?.errors) && geometryResult.errors.length > 0) {
           geometryErrored = true;
@@ -805,7 +802,6 @@ export const resolveParcelFromOpenDataPortal = async (input: {
       lookupInput.normalizedAddress,
       ...(lookupInput.addressVariants || [])
     );
-    const queryLimit = unitHints.size > 0 ? 1000 : 500;
     for (const dataset of textQueryDatasets) {
       if (!dataset.datasetId) continue;
       let datasetMatched = false;
@@ -816,8 +812,7 @@ export const resolveParcelFromOpenDataPortal = async (input: {
         datasetAttempted = true;
         const result = await provider.queryByText({
           datasetId: dataset.datasetId,
-          searchText,
-          limit: queryLimit
+          searchText
         });
         if (result.errors && result.errors.length > 0) {
           datasetErrored = true;
@@ -836,6 +831,14 @@ export const resolveParcelFromOpenDataPortal = async (input: {
             buildExpectedSources(input.portalUrl, dataset.datasetId)
           ));
           break;
+        }
+        if (Array.isArray(result.warnings) && result.warnings.length > 0) {
+          dataGaps.push(buildDataGap(
+            "Parcel dataset query returned an incomplete result.",
+            result.warnings.map((w) => `${w.message} (${w.code})`).join("; "),
+            "stale",
+            buildExpectedSources(input.portalUrl, dataset.datasetId)
+          ));
         }
         const records = buildCandidatesFromRecords(result.records, "assessor");
         if (records.length > 0) {
@@ -875,8 +878,7 @@ export const resolveParcelFromOpenDataPortal = async (input: {
       geometryAttempted = true;
       const result = await provider.queryByGeometry({
         datasetId: dataset.datasetId,
-        point: params.point,
-        limit: 25
+        point: params.point
       });
       if (result.errors && result.errors.length > 0) {
         geometryErrored = true;

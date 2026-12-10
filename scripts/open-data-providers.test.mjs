@@ -137,6 +137,9 @@ const runSocrataPaginationAndCachingTest = async () => {
   assert.ok(firstPage.includes("%24order="), "Expected stable Socrata ordering parameter.");
   assert.ok(firstPage.includes("%24select="), "Expected Socrata field projection parameter.");
 
+  const unlimited = await provider.queryByText({ datasetId: "pg-1" });
+  assert.equal(unlimited.records.length, 350, "Without a caller limit every row must be read (no 500-row / 5-page cap).");
+
   await provider.queryByText({ datasetId: "pg-1", limit: 10 });
   const metadataCalls = calls.filter((entry) => entry.includes("/api/views/pg-1.json"));
   assert.equal(metadataCalls.length, 1, "Expected Socrata metadata fetch to be cached per dataset.");

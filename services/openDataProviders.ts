@@ -8,8 +8,6 @@ import type {
 import {
   OPEN_DATA_DISCOVERY_MAX_DATASETS,
   OPEN_DATA_DISCOVERY_MAX_ITEM_FETCHES,
-  OPEN_DATA_PROVIDER_MAX_PAGES,
-  OPEN_DATA_PROVIDER_MAX_RECORDS,
   OPEN_DATA_QUERY_CACHE_TTL_MS
 } from "../constants";
 import { fetchJsonWithRetry, fetchTextWithRetry, enforceRateLimit } from "./openDataHttp";
@@ -17,6 +15,7 @@ import { getOpenDataConfig } from "./openDataConfig";
 import { buildSocrataSodaEndpoint, planSocrataDiscoveryQuery } from "./socrataRagPlanner";
 import { recordRagOutcome } from "./ragTelemetry";
 import { pointInGeometry } from "./spatialJoin";
+import { arcgisFetchAll } from "./openDataPaging";
 import type { GeoJsonGeometry } from "./parcelResolution";
 
 export type OpenDataField = {
@@ -50,6 +49,12 @@ export type OpenDataQueryResult = {
   total?: number;
   nextOffset?: number;
   errors?: OpenDataProviderError[];
+  /** Pages requested and rows received, so callers can log "N records in M pages". */
+  pagesFetched?: number;
+  /** Server-side count where the server reports one. */
+  expected?: number;
+  /** Problems that left a result incomplete (rows were still returned). Logged by callers, never dropped. */
+  warnings?: OpenDataProviderError[];
 };
 
 export type OpenDataProviderContext = {
@@ -63,6 +68,7 @@ export type OpenDataQueryInput = {
   searchText?: string;
   point?: { lat: number; lon: number };
   geometry?: GeoJsonGeometry;
+  /** Optional caller limit. Leave unset to read every matching record (the default). */
   limit?: number;
   offset?: number;
 };
@@ -675,15 +681,15 @@ const buildSocrataProvider = (context: OpenDataProviderContext): OpenDataProvide
   const runPagedSocrataQuery = async (input: {
     datasetId: string;
     baseParams: URLSearchParams;
-    limit: number;
+    limit?: number;
     offset: number;
     orderClause?: string;
     geometryFieldNames?: string[];
   }): Promise<OpenDataQueryResult> => {
-    const safeLimit = Math.max(1, Math.min(Math.trunc(input.limit), OPEN_DATA_PROVIDER_MAX_RECORDS));
+    // No row or page cap: page until the server returns a short page (or the caller's own limit).
+    const safeLimit = input.limit === undefined ? Number.POSITIVE_INFINITY : Math.max(1, Math.trunc(input.limit));
     const safeOffset = Math.max(0, Math.trunc(input.offset));
-    const maxPages = Math.max(1, OPEN_DATA_PROVIDER_MAX_PAGES);
-    const perPage = Math.max(1, Math.min(200, safeLimit));
+    const perPage = Number.isFinite(safeLimit) ? Math.max(1, Math.min(1000, safeLimit)) : 1000;
     const records: OpenDataRecord[] = [];
     const seenRecordKeys = new Set<string>();
     const geometryFieldNames = Array.isArray(input.geometryFieldNames) ? input.geometryFieldNames : [];
@@ -692,13 +698,14 @@ const buildSocrataProvider = (context: OpenDataProviderContext): OpenDataProvide
     let lastError: OpenDataProviderError | undefined;
     let lastRagUsageId: string | undefined;
 
-    while (pages < maxPages && records.length < safeLimit) {
+    while (records.length < safeLimit) {
       const pageParams = new URLSearchParams(input.baseParams);
       const remaining = Math.max(1, safeLimit - records.length);
       pageParams.set("$limit", String(Math.min(perPage, remaining)));
       pageParams.set("$offset", String(currentOffset));
-      if (input.orderClause && !pageParams.has("$order")) {
-        pageParams.set("$order", input.orderClause);
+      // A stable order is required for $offset paging to return every row exactly once.
+      if (!pageParams.has("$order")) {
+        pageParams.set("$order", input.orderClause ? `${input.orderClause},:id` : ":id");
       }
       const primarySodaPlan = buildSocrataSodaEndpoint({
         portalUrl,
@@ -747,30 +754,42 @@ const buildSocrataProvider = (context: OpenDataProviderContext): OpenDataProvide
         break;
       }
 
-      pageRows.forEach((row: any, index: number) => {
+      const before = records.length;
+      pageRows.forEach((row: any) => {
         const record = toSocrataRecord(row, geometryFieldNames);
-        const key = record.id || `${currentOffset + index}|${JSON.stringify(record.attributes || {})}`;
+        const key = record.id || JSON.stringify(record.attributes || {});
         if (seenRecordKeys.has(key)) return;
         seenRecordKeys.add(key);
         records.push(record);
       });
-
-      const pageLimit = Number(pageParams.get("$limit") || 0) || perPage;
-      currentOffset += pageRows.length;
-      pages += 1;
-      if (pageRows.length < pageLimit) {
+      if (records.length === before) {
+        // The server ignored $offset and repeated rows already received: stop, and say so.
+        lastError = { code: "paging_repeated_rows", message: `server repeated rows at offset ${currentOffset}; paging stopped` };
         break;
       }
+
+      // Some servers cap a page below the requested $limit, so a short page is not proof of the
+      // end: keep paging until a page comes back empty.
+      currentOffset += pageRows.length;
+      pages += 1;
     }
 
-    const nextOffset = records.length >= safeLimit ? safeOffset + records.length : undefined;
+    const nextOffset = Number.isFinite(safeLimit) && records.length >= safeLimit ? safeOffset + records.length : undefined;
     if (records.length > 0) {
-      return { records: records.slice(0, safeLimit), nextOffset };
+      const sliced = Number.isFinite(safeLimit) ? records.slice(0, safeLimit) : records;
+      return {
+        records: sliced,
+        nextOffset,
+        pagesFetched: pages,
+        total: sliced.length,
+        // A page error after some rows arrived is reported, never swallowed.
+        warnings: lastError ? [{ ...lastError, message: `${lastError.message} (after ${records.length} rows; result incomplete)` }] : undefined
+      };
     }
     if (lastError) {
-      return { records: [], errors: [lastError] };
+      return { records: [], errors: [lastError], pagesFetched: pages };
     }
-    return { records: [], nextOffset: undefined };
+    return { records: [], nextOffset: undefined, pagesFetched: pages, total: 0 };
   };
 
   const discoverDatasets = async (query: string, limit = OPEN_DATA_DISCOVERY_MAX_DATASETS) => {
@@ -917,7 +936,7 @@ const buildSocrataProvider = (context: OpenDataProviderContext): OpenDataProvide
   };
 
   const queryByText = async (input: OpenDataQueryInput): Promise<OpenDataQueryResult> => {
-    const limit = Math.max(1, Math.min(Math.trunc(input.limit ?? 50), OPEN_DATA_PROVIDER_MAX_RECORDS));
+    const limit = input.limit === undefined ? undefined : Math.max(1, Math.trunc(input.limit));
     const offset = Math.max(0, input.offset ?? 0);
     const fields = await listFields(input.datasetId);
     const geometryFieldNames = fields.filter((field) => field.isGeometry).map((field) => field.name);
@@ -959,7 +978,7 @@ const buildSocrataProvider = (context: OpenDataProviderContext): OpenDataProvide
     };
 
     for (const template of templates) {
-      if (merged.length >= limit) break;
+      if (limit !== undefined && merged.length >= limit) break;
       const params = new URLSearchParams(baseParams);
       if (template.where) {
         params.set("$where", template.where);
@@ -982,8 +1001,10 @@ const buildSocrataProvider = (context: OpenDataProviderContext): OpenDataProvide
 
     if (merged.length > 0) {
       return {
-        records: merged.slice(0, limit),
-        nextOffset: merged.length >= limit ? offset + limit : undefined
+        records: limit === undefined ? merged : merged.slice(0, limit),
+        nextOffset: limit !== undefined && merged.length >= limit ? offset + limit : undefined,
+        total: merged.length,
+        warnings: errors.length > 0 ? errors : undefined
       };
     }
     return {
@@ -993,7 +1014,7 @@ const buildSocrataProvider = (context: OpenDataProviderContext): OpenDataProvide
   };
 
   const queryByGeometry = async (input: OpenDataQueryInput): Promise<OpenDataQueryResult> => {
-    const limit = Math.max(1, Math.min(Math.trunc(input.limit ?? 50), OPEN_DATA_PROVIDER_MAX_RECORDS));
+    const limit = input.limit === undefined ? undefined : Math.max(1, Math.trunc(input.limit));
     const offset = Math.max(0, input.offset ?? 0);
     const fields = await listFields(input.datasetId);
     const geometryField = fields.find((field) => field.isGeometry)?.name;
@@ -1061,7 +1082,7 @@ const buildSocrataProvider = (context: OpenDataProviderContext): OpenDataProvide
           continue;
         }
         mergeById(combined, result.records || []);
-        if (combined.length > 0 || combined.length >= limit) {
+        if (combined.length > 0) {
           break;
         }
       }
@@ -1097,8 +1118,10 @@ const buildSocrataProvider = (context: OpenDataProviderContext): OpenDataProvide
 
     if (combined.length > 0) {
       return {
-        records: combined.slice(0, limit),
-        nextOffset: combined.length >= limit ? offset + limit : undefined
+        records: limit === undefined ? combined : combined.slice(0, limit),
+        nextOffset: limit !== undefined && combined.length >= limit ? offset + limit : undefined,
+        total: combined.length,
+        warnings: errors.length > 0 ? errors : undefined
       };
     }
     return {
@@ -1332,30 +1355,28 @@ const buildArcGisProvider = (context: OpenDataProviderContext): OpenDataProvider
     return undefined;
   };
 
+  // Reads every page: count first, then resultOffset paging while the server reports
+  // exceededTransferLimit (the old reader took one page and ignored that flag).
   const queryLayer = async (
     layerUrl: string,
-    params: Record<string, string>
+    params: Record<string, string>,
+    limit?: number
   ): Promise<OpenDataQueryResult> => {
-    const query = new URLSearchParams({ f: "json", ...params });
-    const url = `${layerUrl}/query?${query.toString()}`;
     await enforceRateLimit(`arcgis:${portalUrl}`, arcgisRateLimitMs);
-    const response = await fetchJsonWithPortalCache<any>(withToken(url), {}, { portalType: "arcgis", portalUrl });
-    if (!response.ok || !response.data) {
-      const errorMessage = "error" in response ? response.error : "query failed";
-      return { records: [], errors: [{ code: "query_failed", message: errorMessage, status: response.status }] };
-    }
-    const features = Array.isArray(response.data?.features) ? response.data.features : [];
+    const result = await arcgisFetchAll({ layerUrl, params, portalUrl, withToken });
+    const features = limit === undefined ? result.rows : result.rows.slice(0, limit);
     const records = features.map((feature: any) => ({
       id: asString(feature?.attributes?.OBJECTID),
       attributes: feature?.attributes || {},
       geometry: parseArcGisGeometry(feature?.geometry)
     }));
-    const total = typeof response.data?.exceededTransferLimit === "boolean" && response.data.exceededTransferLimit
-      ? undefined
-      : Array.isArray(features)
-        ? features.length
-        : undefined;
-    return { records, total };
+    const warnings = result.errors.length > 0
+      ? result.errors.map((message) => ({ code: "query_incomplete", message }))
+      : undefined;
+    if (records.length === 0 && result.errors.length > 0 && result.pages === 0) {
+      return { records: [], errors: [{ code: "query_failed", message: result.errors.join("; ") }] };
+    }
+    return { records, total: records.length, expected: result.expected, pagesFetched: result.pages, warnings };
   };
 
   const queryByText = async (input: OpenDataQueryInput): Promise<OpenDataQueryResult> => {
@@ -1364,8 +1385,7 @@ const buildArcGisProvider = (context: OpenDataProviderContext): OpenDataProvider
     const layer = selectArcGisLayer(layers, "text", input.searchText);
     if (!layer) return { records: [], errors: [{ code: "no_layers", message: "No layers found." }] };
     const fields = await listLayerFields(layer);
-    const limit = Math.max(1, Math.trunc(input.limit ?? 50));
-    const offset = Math.max(0, input.offset ?? 0);
+    const limit = input.limit === undefined ? undefined : Math.max(1, Math.trunc(input.limit));
     const searchText = asString(input.searchText);
     let where = "1=1";
     if (searchText) {
@@ -1384,10 +1404,8 @@ const buildArcGisProvider = (context: OpenDataProviderContext): OpenDataProvider
     return queryLayer(layer.url, {
       where,
       outFields: "*",
-      resultOffset: String(offset),
-      resultRecordCount: String(limit),
       outSR: "4326"
-    });
+    }, limit);
   };
 
   const queryByGeometry = async (input: OpenDataQueryInput): Promise<OpenDataQueryResult> => {
@@ -1395,8 +1413,7 @@ const buildArcGisProvider = (context: OpenDataProviderContext): OpenDataProvider
     if (layers.length === 0) return { records: [], errors: [{ code: "no_layers", message: "No layers found." }] };
     const layer = selectArcGisLayer(layers, "geometry");
     if (!layer) return { records: [], errors: [{ code: "no_layers", message: "No layers found." }] };
-    const limit = Math.max(1, Math.trunc(input.limit ?? 50));
-    const offset = Math.max(0, input.offset ?? 0);
+    const limit = input.limit === undefined ? undefined : Math.max(1, Math.trunc(input.limit));
     if (!input.point && !input.geometry) {
       return { records: [], errors: [{ code: "missing_geometry", message: "No geometry supplied." }] };
     }
@@ -1414,10 +1431,8 @@ const buildArcGisProvider = (context: OpenDataProviderContext): OpenDataProvider
       geometryType,
       spatialRel: "esriSpatialRelIntersects",
       outFields: "*",
-      resultOffset: String(offset),
-      resultRecordCount: String(limit),
       outSR: "4326"
-    });
+    }, limit);
   };
 
   return {
@@ -1721,7 +1736,7 @@ const buildDcatProvider = (context: OpenDataProviderContext): OpenDataProvider =
   const queryByText = async (input: OpenDataQueryInput): Promise<OpenDataQueryResult> => {
     const distribution = await loadDistribution(input.datasetId);
     if (!distribution) return { records: [], errors: [{ code: "no_distribution", message: "No distribution found." }] };
-    const limit = Math.max(1, Math.trunc(input.limit ?? 50));
+    const limit = input.limit === undefined ? undefined : Math.max(1, Math.trunc(input.limit));
     const offset = Math.max(0, input.offset ?? 0);
     const records = normalizeDcatRecords(distribution.data);
     const text = (input.searchText || "").toLowerCase();
@@ -1730,13 +1745,13 @@ const buildDcatProvider = (context: OpenDataProviderContext): OpenDataProvider =
       const values = Object.values(record.attributes || {}).join(" ").toLowerCase();
       return values.includes(text);
     });
-    return { records: filtered.slice(offset, offset + limit) };
+    return { records: limit === undefined ? filtered.slice(offset) : filtered.slice(offset, offset + limit) };
   };
 
   const queryByGeometry = async (input: OpenDataQueryInput): Promise<OpenDataQueryResult> => {
     const distribution = await loadDistribution(input.datasetId);
     if (!distribution) return { records: [], errors: [{ code: "no_distribution", message: "No distribution found." }] };
-    const limit = Math.max(1, Math.trunc(input.limit ?? 50));
+    const limit = input.limit === undefined ? undefined : Math.max(1, Math.trunc(input.limit));
     const offset = Math.max(0, input.offset ?? 0);
     const records = normalizeDcatRecords(distribution.data);
     const point = normalizePoint(input.point);
@@ -1745,7 +1760,7 @@ const buildDcatProvider = (context: OpenDataProviderContext): OpenDataProvider =
     }
     if (!point) return { records: [], errors: [{ code: "missing_geometry", message: "No geometry supplied." }] };
     const filtered = records.filter((record) => pointInGeometry(point, record.geometry));
-    return { records: filtered.slice(offset, offset + limit) };
+    return { records: limit === undefined ? filtered.slice(offset) : filtered.slice(offset, offset + limit) };
   };
 
   return {

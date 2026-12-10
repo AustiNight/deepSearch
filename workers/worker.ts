@@ -14,6 +14,7 @@ export interface Env {
   GEMINI_API_KEY: string;
   ALLOWED_ORIGINS?: string;
   SETTINGS_KV: KVNamespace;
+  OPEN_DATA_USER_AGENT?: string;
 }
 
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) => {
@@ -286,7 +287,11 @@ const createScopedFetch = (context: OutboundContext) => {
   };
 };
 
-const sanitizeProxyHeaders = (raw: unknown) => {
+// Identifying User-Agent for open-data APIs (Nominatim, SEC EDGAR, Wikidata and others require one).
+// SEC asks for a contact address in it; set OPEN_DATA_USER_AGENT on the Worker to add one.
+const DEFAULT_OPEN_DATA_USER_AGENT = "DeepSearch/1.0 (+https://deepsearches.app; research app open-data proxy)";
+
+const sanitizeProxyHeaders = (raw: unknown, userAgent?: string) => {
   if (!raw || typeof raw !== "object") return {};
   const headers: Record<string, string> = {};
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
@@ -299,7 +304,7 @@ const sanitizeProxyHeaders = (raw: unknown) => {
   if (!headers["Accept"] && !headers["accept"]) {
     headers["Accept"] = "application/json,text/plain;q=0.9,*/*;q=0.8";
   }
-  headers["User-Agent"] = "deepsearches-open-data-proxy";
+  headers["User-Agent"] = (userAgent || "").trim() || DEFAULT_OPEN_DATA_USER_AGENT;
   return headers;
 };
 
@@ -653,7 +658,7 @@ export default {
         return json({ error: "Blocked private network target." }, 400, corsHeaders);
       }
 
-      const headers = sanitizeProxyHeaders(data?.headers);
+      const headers = sanitizeProxyHeaders(data?.headers, env.OPEN_DATA_USER_AGENT);
       let upstream: Response;
       try {
         upstream = await outboundFetch(targetUrl.toString(), { method: "GET", headers }, "open-data");

@@ -326,6 +326,27 @@ const getVerifiedSources = (sources: unknown) => {
   return sources.filter(isVerifiedSource);
 };
 
+const csvCell = (value: unknown) => {
+  const text = value === null || value === undefined ? '' : String(value);
+  return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+};
+
+const downloadAttachmentCsv = (attachment: NonNullable<FinalReport['attachments']>[number]) => {
+  const columns = Array.from(new Set(attachment.rows.flatMap((row) => Object.keys(row))));
+  const lines = [
+    `# ${attachment.name} | ${attachment.sourceUrl} | ${attachment.query}`,
+    columns.map(csvCell).join(','),
+    ...attachment.rows.map((row) => columns.map((column) => csvCell(row[column])).join(','))
+  ];
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${attachment.datasetId || 'records'}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+};
+
 export const ReportView: React.FC<Props> = ({ report }) => {
   const primaryRecordCoverage = report.provenance?.primaryRecordCoverage;
   const compliance = report.provenance?.compliance;
@@ -495,6 +516,35 @@ export const ReportView: React.FC<Props> = ({ report }) => {
       {report.runCost && (
         <div className="mb-6 print:hidden">
           <RunCostPanel snapshot={report.runCost} compact />
+        </div>
+      )}
+
+      {Array.isArray(report.attachments) && report.attachments.length > 0 && (
+        <div className="mb-6 rounded-lg border border-cyber-blue/40 bg-cyber-blue/5 p-4 text-sm" data-testid="open-data-attachments">
+          <p className="font-semibold text-cyber-blue mb-2">Open data records behind this report</p>
+          <ul className="space-y-2">
+            {report.attachments.map((attachment) => {
+              const complete = attachment.expected === undefined || attachment.expected === attachment.fetched;
+              return (
+                <li key={`${attachment.datasetId}-${attachment.name}`} className="flex flex-wrap items-center gap-2">
+                  <span className="text-gray-200">{attachment.name}</span>
+                  <span className={complete ? 'text-gray-400' : 'text-yellow-400 font-semibold'}>
+                    {attachment.expected !== undefined
+                      ? `${attachment.fetched} of ${attachment.expected} records${complete ? '' : ' (INCOMPLETE)'}`
+                      : `${attachment.fetched} records`}
+                    {attachment.datasetUpdatedAt ? ` · dataset updated ${attachment.datasetUpdatedAt}` : ''}
+                  </span>
+                  {attachment.attribution && <span className="text-gray-400">{attachment.attribution}</span>}
+                  <button
+                    onClick={() => downloadAttachmentCsv(attachment)}
+                    className="print:hidden flex items-center gap-1 px-2 py-1 bg-gray-800 hover:bg-gray-700 rounded text-xs"
+                  >
+                    <Download className="w-3 h-3" /> CSV
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
         </div>
       )}
 

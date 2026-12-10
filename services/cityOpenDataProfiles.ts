@@ -1,5 +1,5 @@
 import type { DataGap, Jurisdiction, NormalizedSource } from "../types";
-import { isDallasJurisdiction, runDallasEvidencePack } from "./dallasEvidencePack";
+import { isDallasJurisdiction, runDallasEvidencePack, type OpenDataAttachment } from "./dallasEvidencePack";
 
 export type CityOpenDataProfileResult = {
   findingsText: string;
@@ -7,9 +7,15 @@ export type CityOpenDataProfileResult = {
   dataGaps: DataGap[];
   queryAttempts?: Array<{
     datasetId?: string;
+    datasetTitle?: string;
     queryType?: string;
     matched?: number;
+    expected?: number;
+    complete?: boolean;
+    error?: string;
   }>;
+  /** Every matching record, attached to the report as a download. */
+  attachments?: OpenDataAttachment[];
 };
 
 export type CityOpenDataProfile = {
@@ -17,7 +23,7 @@ export type CityOpenDataProfile = {
   label: string;
   phaseLabel: string;
   matches: (jurisdiction?: Jurisdiction) => boolean;
-  run: (input: { address: string; jurisdiction?: Jurisdiction }) => Promise<CityOpenDataProfileResult>;
+  run: (input: { address: string; jurisdiction?: Jurisdiction; log?: (message: string) => void }) => Promise<CityOpenDataProfileResult>;
 };
 
 const normalizeToken = (value?: string) => (value || "").toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -37,17 +43,14 @@ const dallasProfile: CityOpenDataProfile = {
   label: "Dallas",
   phaseLabel: "PHASE 3D: CITY PROFILE (DALLAS)",
   matches: isDallasJurisdiction,
-  run: async ({ address, jurisdiction }) => {
-    const result = await runDallasEvidencePack({ address, jurisdiction });
+  run: async ({ address, jurisdiction, log }) => {
+    const result = await runDallasEvidencePack({ address, jurisdiction, log });
     return {
       findingsText: result.findingsText,
       sources: result.sources,
       dataGaps: result.dataGaps,
-      queryAttempts: result.queryAttempts.map((attempt) => ({
-        datasetId: attempt.datasetId,
-        queryType: attempt.queryType,
-        matched: attempt.matched
-      }))
+      queryAttempts: result.queryAttempts,
+      attachments: result.attachments
     };
   }
 };
