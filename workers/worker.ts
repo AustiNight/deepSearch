@@ -848,6 +848,10 @@ export default {
       }, 200, corsHeaders);
     }
 
+    if (url.pathname !== "/api/openai/responses" && url.pathname !== "/api/gemini/generateContent") {
+      return json({ error: "Not found" }, 404, corsHeaders);
+    }
+
     if (request.method !== "POST") {
       return json({ error: "Method not allowed" }, 405, corsHeaders);
     }
