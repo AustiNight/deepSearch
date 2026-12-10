@@ -1,4 +1,5 @@
 import { GoogleGenAI, Type } from "@google/genai";
+import { buildAnswerLayout, type AnswerContext } from "./answerLayout";
 import { resolveProxyBaseUrl } from "./proxyBaseUrl";
 import { apiFetch } from "./apiClient";
 import { GEMINI_MODEL_FAST, GEMINI_MODEL_REASONING } from "../constants";
@@ -430,7 +431,9 @@ export const generateSectorAnalysis = async (
     Do NOT just give generic names. Make the tasks specific and include a concrete initialQuery for each sector.
     Each initialQuery is sent verbatim to a web search engine: write it as a precise search query built
     from the subject and specific terms (names, dates, places, numbers), never the user's whole question.
-    Ensure sectors collectively cover blueprint fields and key taxonomy subtopics.
+    Ensure sectors collectively cover blueprint fields and key taxonomy subtopics that matter for this question.
+    The context lists "Search ideas" from templates and earlier runs: adapt the ones that fit into precise
+    queries and ignore the rest; list every idea you used in "ideasUsed", copied exactly.
     If you include any Socrata discovery or SODA requests in an initialQuery, you MUST first consult the RAG reference above.
     Cite the exact parameter rules and endpoint format from the RAG in the sector output and include \`ragEvidence\` with the chunk ids you used (e.g., ["section-purpose-1"]).
     If the RAG reference is "none", do NOT propose Socrata discovery or SODA requests.
@@ -725,8 +728,10 @@ export const critiqueAndFindGaps = async (
     3. Is there a "Competitor" or "Alternative" we completely missed?
     4. Are any blueprint fields or taxonomy subtopics still missing?
 
-    If MAJOR gaps, propose a specific gap-fill search.
-    
+    List EVERY gap that matters for answering the user's request in "gaps", each with one precise,
+    neutral web search query (entity + attribute, never the value being checked). Do not repeat a
+    search listed under "Searches already run". Empty list if nothing important is missing.
+
     Return JSON.
   `;
 
@@ -741,6 +746,17 @@ export const critiqueAndFindGaps = async (
           properties: {
             isExhaustive: { type: Type.BOOLEAN },
             gapAnalysis: { type: Type.STRING },
+            gaps: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  name: { type: Type.STRING },
+                  task: { type: Type.STRING },
+                  query: { type: Type.STRING }
+                }
+              }
+            },
             newMethod: {
               type: Type.OBJECT,
               properties: {
@@ -768,7 +784,8 @@ export const synthesizeGrandReport = async (
   preferredSources: string[] = [],
   authorityFloor: number = 70,
   _modelOverrides?: ModelOverrides,
-  options?: RequestOptions
+  options?: RequestOptions,
+  answerContext?: AnswerContext
 ) => {
   const currentDate = new Date().toDateString();
   const allowRawStorage = !isAddressLike(topic);
@@ -776,8 +793,7 @@ export const synthesizeGrandReport = async (
   // Combine huge amount of text
   const combinedText = allFindings.map(f => `
     AGENT: ${f.source}
-    FOCUS: ${f.focus}
-    RAW DATA: ${f.content}
+    ${f.focus ? `FOCUS: ${f.focus}\n    ` : ""}RAW DATA: ${f.content}
   `).join("\n====================\n");
 
   const preferredSourcesText = preferredSources.length > 0
@@ -813,16 +829,11 @@ export const synthesizeGrandReport = async (
     1. **NO FLUFF**. Every sentence must convey a fact or analysis.
     2. **CLAIM-LEVEL CITATIONS REQUIRED**. Every sentence with a factual claim must end with one or more inline URL citations from public, report-backed sources. Do not rely on section-level citations or the bibliography alone.
     3. **BIBLIOGRAPHY IS MANDATORY**. Prefer preferred/historical sources when available, but include other public sources if necessary and explicitly identify them as emerging/non-preferred in narrative language.
-    4. **COMPARE & CONTRAST**. Do not just list facts. Compare Option A vs Option B with numbers.
+    4. **ANSWER THE QUESTION ASKED**, in the layout below for its question type. Compare options only when the question compares options.
     5. **SOURCE PRIORITY**: Prefer higher-authority sources (government/official > quasi-official > aggregator > social) and the most recent evidence. When sources conflict, prioritize authority first, then recency. Favor sources with authority score >= ${Math.max(0, Math.min(100, authorityFloor))}.
-    6. **HYPOTHESIS**: Based on the data, what is the strongest conclusion?
-    
-    STRUCTURE:
-    - **Executive Brief**: The bottom line (Verdict).
-    - **Key Metrics Table**: A Markdown table comparing key options/entities.
-    - **Sector Analysis**: Deep dive into the dimensions found (Economic, Technical, etc).
-    - **Consensus & Conflicts**: What do sources agree on? Where do they disagree?
-    - **Master Bibliography**: List of distinct URLs referenced.
+    6. **OPEN DATA**: records from official open-data APIs are primary sources; cite their dataset URL and give record counts exactly as stated.
+
+    ${buildAnswerLayout({ ...(answerContext || {}), addressLike: isAddressLike(topic) })}
     - **Visualizations (optional)**: If a chart or image would clarify the data, include a \`visualizations\` array.
       Chart schema: { type: "bar"|"line"|"area", title, caption?, sources: [urls], data: { labels: string[], series: [{ name, data: number[] }], unit? } }.
       Image schema: { type: "image", title, caption?, sources: [urls], data: { url, alt?, width?, height? } }.
@@ -831,7 +842,7 @@ export const synthesizeGrandReport = async (
     OUTPUT JSON FIELDS:
     { schemaVersion: 1, title, summary, sections, visualizations, provenance }
 
-    Tone: Academic, rigorous, exhausted.
+    Tone: plain, precise, rigorous.
     ${strict ? "Return ONLY a valid JSON object. Do not include markdown, code fences, or extra text." : "Return JSON."}
   `;
 

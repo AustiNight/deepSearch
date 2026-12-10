@@ -85,3 +85,40 @@ assert.equal(snap.failedCalls, 1);
 assert.equal(snap.failures[0].kind, "network");
 
 console.log("query-understanding tests passed");
+
+// --- batch 2026-12-10: gap-driven rounds, answer layout, Dallas geocoder parameters ---
+{
+  const { normalizeCritiqueGaps } = await import("../services/critiqueGaps.ts");
+  const gaps = normalizeCritiqueGaps({
+    gaps: [
+      { name: "Cost", task: "final cost", query: "JWST total lifecycle cost GAO" },
+      { name: "dup", task: "x", query: "jwst total lifecycle cost gao" },
+      { name: "empty", task: "x", query: "" }
+    ],
+    newMethod: { name: "Orbit", task: "orbit", query: "JWST L2 halo orbit distance" }
+  });
+  assert.deepEqual(gaps.map((g) => g.query), ["JWST total lifecycle cost GAO", "JWST L2 halo orbit distance"]);
+  assert.deepEqual(normalizeCritiqueGaps({ gaps: [] }), []);
+  assert.deepEqual(normalizeCritiqueGaps(null), []);
+
+  const { buildAnswerLayout } = await import("../services/answerLayout.ts");
+  const fact = buildAnswerLayout({ questionType: "fact", subject: "JWST" });
+  assert.ok(/Direct Answer/.test(fact) && !/Comparison Table/.test(fact), "fact questions get direct answers, not a comparison table");
+  const local = buildAnswerLayout({ questionType: "local_business" });
+  assert.ok(/Name \| Address \| Phone \| Hours/.test(local), "local business gets a business table");
+  const cmp = buildAnswerLayout({ questionType: "comparison", alternatives: ["A", "B"] });
+  assert.ok(/Comparison Table/.test(cmp) && /A, B/.test(cmp));
+  const events = buildAnswerLayout({ questionType: "current_events", timeSensitive: true });
+  assert.ok(/What Is Disputed/.test(events) && /TIME-SENSITIVE/.test(events));
+  assert.ok(/QUESTION TYPE: topic_overview/.test(buildAnswerLayout({ questionType: "weird" })));
+  assert.ok(/Disputed or Not Confirmed/.test(fact));
+
+  const { buildDallasGeocoderUrl, splitUsAddress } = await import("../services/openDataGeocoding.ts");
+  const url = new URL(buildDallasGeocoderUrl("1500 Marilla St, Dallas, TX 75201"));
+  assert.equal(url.searchParams.get("Street"), "1500 MARILLA ST");
+  assert.equal(url.searchParams.get("City"), "Dallas");
+  assert.equal(url.searchParams.get("ZIP"), "75201");
+  assert.equal(url.searchParams.get("SingleLine"), null, "SingleLine is not the locator's field name");
+  assert.deepEqual(splitUsAddress("1500 Marilla St Dallas TX 75201"), { street: "1500 Marilla St", city: "Dallas", zip: "75201" });
+  console.log("batch 2026-12-10 tests passed");
+}

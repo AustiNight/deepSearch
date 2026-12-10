@@ -45,6 +45,8 @@ import { buildUnsupportedJurisdictionGap, classifyAddressScope, AddressScopeClas
 import { resolveParcelFromOpenDataPortal } from '../services/openDataParcelResolution';
 import { runOpenDataParcelResolutionPhase } from '../services/openDataPhase3C';
 import { resolveCityOpenDataProfile } from '../services/cityOpenDataProfiles';
+import { normalizeCritiqueGaps } from '../services/critiqueGaps';
+import type { OpenDataAttachment } from '../services/dallasEvidencePack';
 import { normalizeSourcesFromText } from '../services/sourceNormalization';
 import {
   buildIndividualRecallQueries,
@@ -554,7 +556,6 @@ const EVIDENCE_RECOVERY_BASE_DELAY_MS = 700;
 const EVIDENCE_RECOVERY_MAX_QUERIES = 6;
 const EVIDENCE_RECOVERY_PRIORITY_SCORE_MIN = 4;
 const EVIDENCE_RECOVERY_MAX_FALLBACK_QUERIES = 2;
-const EVIDENCE_RECOVERY_MAX_TEXT_CHARS = 12000;
 
 type EvidenceRecoveryCacheEntry = {
   text: string;
@@ -2239,6 +2240,8 @@ export const useOverseer = () => {
     };
     let openDataPortalDataGaps: DataGap[] = [];
     let cityProfileDataGaps: DataGap[] = [];
+    // Full open-data record sets, attached to the report as downloads (never sampled).
+    const openDataAttachments: OpenDataAttachment[] = [];
 
     const registerMethodQuery = (
       query: string,
@@ -2330,6 +2333,8 @@ export const useOverseer = () => {
       failedSearches?: number;
       totalSearches?: number;
       failed?: boolean;
+      /** Claims pulled from this agent's search results (claim ledger). */
+      claims?: any[];
     };
     const agentOutcomes = { ran: 0, failed: 0 };
     const runSourceUris = new Set<string>();
@@ -2664,12 +2669,8 @@ export const useOverseer = () => {
       );
 
       if (classification.isUncertain) {
-        const generalTemplates = listTacticsForVertical(taxonomy, 'general_discovery');
-        const discoveryTopicVariants = isAddressLike(topic)
-          ? normalizeAddressVariants(topic)
-          : [topic];
-        const expanded = expandTacticTemplates(generalTemplates, { topic: discoveryTopicVariants }, { allowUnresolved: false });
-        const discoveryQueries = uniqueList(expanded.map(e => e.query)).slice(0, Math.min(2, maxMethodAgents));
+        // Discovery runs the planner's own direct searches (fixed templates are never sent as searches).
+        const discoveryQueries = uniqueList(understanding.searchQueries).slice(0, Math.min(2, maxMethodAgents));
 
         if (discoveryQueries.length > 0) {
           logOperator(
@@ -2720,7 +2721,8 @@ export const useOverseer = () => {
             if (result.text) discoveryTexts.push(result.text);
           }
 
-          const contextText = discoveryTexts.join('\n').substring(0, 12000);
+          // Full discovery text goes to the classifier (no truncation).
+          const contextText = discoveryTexts.join('\n');
           if (contextText.trim()) {
             classificationRaw = await runSafely(classifyResearchVertical({
               topic,
@@ -2930,10 +2932,8 @@ export const useOverseer = () => {
       const blueprintSummaryText = blueprintSelections
         .map(b => `${b.label} (${b.id}): ${b.fields.join(', ') || 'none'}`)
         .join(' | ');
-      const templateLimit = 40;
-      const limitedTemplates = uniqueTemplates.slice(0, templateLimit);
-      const templateContextText = limitedTemplates.join(' | ')
-        + (uniqueTemplates.length > templateLimit ? ` | +${uniqueTemplates.length - templateLimit} more` : '');
+      // Every template goes to the planner as an idea (no 40-item cut).
+      const templateContextText = uniqueTemplates.join(' | ');
       const researchContextText = [
         `User Request: ${topic}`,
         `Subject: ${searchSubject}`,
@@ -2944,7 +2944,7 @@ export const useOverseer = () => {
         `Selected Verticals: ${selectedVerticals.map(v => `${v.id}:${v.weight.toFixed(2)}`).join(', ') || 'none'}`,
         `Blueprint Fields: ${blueprintSummaryText || 'none'}`,
         `Taxonomy Subtopics: ${taxonomySummaryText || 'none'}`,
-        `Tactic Templates: ${templateContextText || 'none'}`
+        `Tactic Templates (ideas only): ${templateContextText || 'none'}`
       ].join('\n');
 
       const buildPackLabelForQuery = (query: string) => {
@@ -2982,7 +2982,8 @@ export const useOverseer = () => {
         if (!context.resultText || context.resultText.length < 400) return;
         taxonomyProposalBudget -= 1;
         const hintVerticals = selectedVerticalIds.length > 0 ? selectedVerticalIds : inferVerticalHints(topic);
-        const snippet = context.resultText.substring(0, 8000);
+        // Full findings text (no 8,000-character cut).
+        const snippet = context.resultText;
 
         taxonomyGrowthQueue = taxonomyGrowthQueue.then(async () => {
           if (!isActive()) return;
@@ -3036,7 +3037,13 @@ export const useOverseer = () => {
         });
       };
 
-      // --- PHASE 0.5: METHOD DISCOVERY (HOW TO RESEARCH THE TOPIC) ---
+      // Open-data findings that already answer part of the question (filled by the open-data router).
+      let openDataContextText = '';
+
+      // --- PHASE 0.5: SEARCH IDEAS (formerly method discovery) ---
+      // Fixed templates are never sent to the search engine as-is. Template queries, "how to research"
+      // ideas, saved domains and saved methods all go to the sector planner as ideas; only queries the
+      // planner writes (or adapts) are run. The full idea list is logged so it is visible.
       applyCheckpointTuning("phase05");
       const discoveryTemplates = (selectedVerticalIds.includes('location') && isAddressLike(topic))
         ? METHOD_DISCOVERY_TEMPLATES_ADDRESS
@@ -3056,115 +3063,36 @@ export const useOverseer = () => {
           domainHint: extractDomainFromTopic(topic)
         })
         : [];
-      const tacticDiscoveryQueries = uniqueList(
-        tacticPacks.flatMap(pack => pack.expanded.slice(1, 3).map(t => t.query))
-      );
-      const forcedDiscoveryQueries = discoveryTemplateQueries
-        .filter(q => q.toLowerCase().includes('public records'))
-        .slice(0, 1);
-      const discoveryQueries = uniqueList([
-        ...forcedDiscoveryQueries,
-        ...individualRecallQueries,
-        ...(tacticDiscoveryQueries.length > 0 ? tacticDiscoveryQueries : subtopicSeedQueries),
-        ...discoveryTemplateQueries
-      ]).slice(0, Math.min(selectedVerticalIds.includes('individual') ? 8 : 6, maxMethodAgents));
       const openDataDiscoveryHints = addressLike && !enforceUsOnlyPolicy
         ? getOpenDatasetHints(["parcel", "zoning", "permit", "code", "311", "911"])
         : [];
       const openDataDiscoveryQueries = openDataDiscoveryHints.map(buildOpenDataDiscoveryQuery);
-      const discoveryQueriesWithOpenData = uniqueList([
+      const savedDomainIdeas = uniqueList(knowledgeBase.domains || []);
+      const savedMethodIdeas = uniqueList(
+        (knowledgeBase.methods || []).flatMap((q) =>
+          q.includes('{topic}') ? topicVariants.map(value => q.replace('{topic}', value)) : [q]
+        )
+      );
+      const plannerIdeaQueries = uniqueList([
+        ...addressDirectQueries,
+        ...individualRecallQueries,
         ...openDataDiscoveryQueries,
-        ...discoveryQueries
-      ]).slice(0, Math.min(6, maxMethodAgents));
-      const orderedDiscoveryQueries = addressLike
-        ? orderAddressMethodDiscoveryQueries(discoveryQueriesWithOpenData)
-        : discoveryQueriesWithOpenData;
-      discoveryTemplateQueries.forEach(q => registerMethodQuery(q, { source: 'method_discovery_template' }));
-      // Method discovery searches for "how to research X". That helps open-ended subjects
-      // (people, companies, places, addresses); for direct questions the planner's own searches
-      // answer the question, so method scouting is not relevant and is skipped (logged).
-      const directQuestionTypes = new Set(['fact', 'how_to', 'comparison', 'buying', 'current_events']);
-      const skipMethodDiscovery = !addressLike
-        && directQuestionTypes.has(understanding.questionType)
-        && !selectedVerticalIds.includes('individual');
-      if (skipMethodDiscovery && orderedDiscoveryQueries.length > 0) {
-        logOperator(
-          'PHASE 0.5: METHOD DISCOVERY',
-          `not relevant for a ${understanding.questionType} question`,
-          'skip "how to research" scouts; direct searches answer the question',
-          `would have run: ${orderedDiscoveryQueries.join(' | ')}`,
-          'info'
-        );
-        setPhaseCardState("0.5", { status: "skipped", reason: `not relevant for ${understanding.questionType} question` });
-      }
-      if (orderedDiscoveryQueries.length > 0 && !skipMethodDiscovery) {
-        logOperator(
-          'PHASE 0.5: METHOD DISCOVERY',
-          'collect method candidates',
-          `spawn ${orderedDiscoveryQueries.length} scouts`,
-          `queries ${orderedDiscoveryQueries.join(' | ')}`,
-          'action'
-        );
-          const discoveryPromises = orderedDiscoveryQueries.map(async (query: string, index: number) => {
-          await wait(index * 600, signal);
-          ensureActive();
-          const agentId = generateId();
-          const agent: Agent = {
-            id: agentId,
-            name: buildAgentNameForQuery('Method Discovery', query, index),
-            type: AgentType.RESEARCHER,
-            status: AgentStatus.SEARCHING,
-            task: 'Discover research methods',
-            reasoning: [`Method discovery query: ${query}`],
-            findings: [],
-            parentId: overseerId
-          };
-          addAgent(agent);
-          addLog(agentId, agent.name, `Deployed for: ${query}`, 'info');
-
-          const result = await runDeepResearchWithGuards(
-            agentId,
-            agent.name,
-            'PHASE 0.5: METHOD DISCOVERY',
-            'Method discovery',
-            query,
-            (msg) => addLog(agentId, agent.name, msg, 'info'),
-            { modelOverrides, role: 'method_discovery', signal }
-          );
-          if (result.skipped) {
-            usedQueries.add(query);
-            return;
-          }
-
-          enqueueTaxonomyGrowth({
-            agentId,
-            agentName: agent.name,
-            focus: 'Method discovery',
-            resultText: result.text || ''
-          });
-
-          updateAgent(agentId, {
-            status: AgentStatus.COMPLETE,
-            reasoning: [`Indexed ${result.sources.length} sources`, `Data Volume: ${result.text.length} chars`]
-          });
-          addLog(agentId, agent.name, `Method Discovery Complete. Sources Vetted: ${result.sources.length}`, 'success');
-
-          const methods = await runSafely(extractResearchMethods(
-            topic,
-            result.text,
-            researchContextText,
-            modelOverrides,
-            requestOptions
-          ));
-          const extracted = Array.isArray(methods?.methods) ? methods.methods : [];
-          const extractedQueries = extracted.map((m: any) => m?.query).filter(Boolean);
-          extractedQueries.forEach((q: string) => registerMethodQuery(q, { source: 'llm_method_discovery' }));
-          methodCandidateQueries.push(...extractedQueries);
-          usedQueries.add(query);
-        });
-
-        await runSafely(Promise.all(discoveryPromises));
-      }
+        ...tacticPackQueries,
+        ...discoveryTemplateQueries,
+        ...savedMethodIdeas
+      ]);
+      const plannerIdeasText = [
+        `Search ideas (from templates and earlier runs; adapt the useful ones into precise queries, ignore the rest; never copy one that does not fit the question): ${plannerIdeaQueries.join(' | ') || 'none'}`,
+        `Domains cited in earlier validated reports (on any topic; use only if relevant): ${savedDomainIdeas.join(', ') || 'none'}`
+      ].join('\n');
+      logOperator(
+        'PHASE 0.5: SEARCH IDEAS',
+        `${plannerIdeaQueries.length} template/method ideas + ${savedDomainIdeas.length} saved domains`,
+        'pass to the sector planner as ideas; no template is searched as-is',
+        plannerIdeaQueries.join(' | ') || 'none',
+        'info'
+      );
+      setPhaseCardState("0.5", { status: "skipped", reason: "templates are planner ideas; no method-discovery searches" });
 
       // --- PHASE 1: DIMENSIONAL MAPPING (SECTORS) ---
       logOperator(
@@ -3177,47 +3105,32 @@ export const useOverseer = () => {
       const sectorPlan = await runSafely(generateSectorAnalysis(
         topic,
         skills,
-        researchContextText,
+        `${researchContextText}\n${plannerIdeasText}${openDataContextText ? `\n${openDataContextText}` : ''}`,
         modelOverrides,
         requestOptions
       ));
+      {
+        const usedIdeas = new Set(
+          (Array.isArray(sectorPlan?.ideasUsed) ? sectorPlan.ideasUsed : [])
+            .map((idea: unknown) => String(idea || '').toLowerCase().trim())
+            .filter(Boolean)
+        );
+        const unusedIdeas = plannerIdeaQueries.filter(idea => !usedIdeas.has(idea.toLowerCase().trim()));
+        logOperator(
+          'PHASE 1: DIMENSIONAL MAPPING',
+          `planner used ${plannerIdeaQueries.length - unusedIdeas.length} of ${plannerIdeaQueries.length} search ideas`,
+          'ideas not used are listed here and were not searched',
+          unusedIdeas.join(' | ') || 'none',
+          'info'
+        );
+      }
       const rawSectors = sectorPlan && Array.isArray(sectorPlan.sectors) ? sectorPlan.sectors : [];
-      const weightMap = new Map(selectedVerticals.map(v => [v.id, v.weight]));
-      const orderedPacks = [...tacticPacks].sort((a, b) => {
-        return (weightMap.get(b.verticalId) || 0) - (weightMap.get(a.verticalId) || 0);
-      });
-      const subtopicSectors = orderedPacks
-        .flatMap((pack) => {
-          const templateSeeds: typeof pack.expanded = [];
-          const seenTemplates = new Set<string>();
-          for (const tactic of pack.expanded) {
-            const key = tactic.template;
-            if (seenTemplates.has(key)) continue;
-            seenTemplates.add(key);
-            templateSeeds.push(tactic);
-          }
-          const seeds = (pack.verticalId === 'individual' && pack.subtopicId === 'assets')
-            ? templateSeeds.slice(0, 2)
-            : templateSeeds.slice(0, 1);
-          return seeds.map((seed, index) => ({
-            name: index === 0
-              ? `${pack.verticalLabel} · ${pack.subtopicLabel}`
-              : `${pack.verticalLabel} · ${pack.subtopicLabel} ${index + 1}`,
-            focus: `${pack.verticalLabel} / ${pack.subtopicLabel}`,
-            initialQuery: seed.query,
-            priority: clamp((weightMap.get(pack.verticalId) || 0) + priorityWeights.sector.subtopicBoost, 0, 1)
-          }));
-        })
-        .filter((sector) => Boolean(sector?.initialQuery)) as Array<{ name: string; focus: string; initialQuery: string; priority: number }>;
       const queryTopic = topicVariants.length > 0 ? topicVariants[0] : searchSubject;
-      const verticalSeeds = subtopicSectors.length > 0
-        ? []
-        : buildVerticalSeedSectors(selectedVerticals, verticalLabels, queryTopic, priorityWeights.sector);
       if (sectorPlan?.error) {
         logOperator(
           'PHASE 1: DIMENSIONAL MAPPING',
           'sector planner call failed',
-          'continue with direct + template searches',
+          'continue with the direct searches only (templates are not run as searches)',
           String(sectorPlan.error),
           'error'
         );
@@ -3238,8 +3151,6 @@ export const useOverseer = () => {
           const rawPriority = typeof sector?.priority === 'number' ? sector.priority : priorityWeights.sector.rawSectorBase;
           return { ...sector, name, focus, initialQuery, priority: clamp(rawPriority, 0, 1) };
         }),
-        ...subtopicSectors,
-        ...verticalSeeds
       ];
 
       // De-duplicate by the query itself (case, quotes and spacing ignored).
@@ -3269,24 +3180,24 @@ export const useOverseer = () => {
         status: AgentStatus.THINKING
       });
 
-      if (sectors.length === 0) sectors.push({ name: "General Researcher", focus: "Overview", initialQuery: queryTopic });
+      if (sectors.length === 0) {
+        sectors.push({ name: "General Researcher", focus: "Overview", initialQuery: queryTopic });
+        logOperator(
+          'PHASE 1: DIMENSIONAL MAPPING',
+          'no planner or direct searches',
+          'run one search on the subject',
+          queryTopic,
+          'warning'
+        );
+      }
       if (sectors.length < minAgents) {
-        const templates = tacticPackQueries.length > 0
-          ? tacticPackQueries
-          : uniqueList(
-            (isAddressLike(topic) ? METHOD_TEMPLATES_ADDRESS : METHOD_TEMPLATES_GENERAL)
-              .flatMap(t => topicVariants.map(value => t.replace('{topic}', value)))
-          );
-        const needed = minAgents - sectors.length;
-        for (let i = 0; i < needed; i++) {
-          const fallbackQuery = templates[i % templates.length] || topic;
-          sectors.push({
-            name: buildAgentNameForQuery('Method Scout', fallbackQuery, i),
-            focus: 'Method-based deep search',
-            initialQuery: fallbackQuery,
-            priority: priorityWeights.sector.fallback
-          });
-        }
+        logOperator(
+          'PHASE 1: DIMENSIONAL MAPPING',
+          `planner wrote ${sectors.length} searches (Min Agents setting is ${minAgents})`,
+          'no template top-up: only planner-written searches run',
+          undefined,
+          'info'
+        );
       }
       if (sectors.length > maxAgents) {
         const trimmed = sectors.slice(0, maxAgents);
@@ -3301,302 +3212,118 @@ export const useOverseer = () => {
       }
       sectors.forEach((s: any) => usedQueries.add(s.initialQuery));
 
-      // --- PHASE 2: MULTI-ROUND SEARCH LOOP ---
-      const methodTemplates = isAddressLike(topic) ? METHOD_TEMPLATES_ADDRESS : METHOD_TEMPLATES_GENERAL;
-      const methodQueriesBase = tacticPackQueries.length > 0
-        ? tacticPackQueries
-        : uniqueList(methodTemplates.flatMap(t => topicVariants.map(value => t.replace('{topic}', value))));
-      if (tacticPackQueries.length === 0) {
-        methodQueriesBase.forEach(q => registerMethodQuery(q, { source: 'method_template_fallback' }));
-      }
-      const methodQueriesFromKB = uniqueList(
-        topicVariants.flatMap(value => knowledgeBase.domains.map(d => `site:${d} ${value}`))
-      );
-      const methodQueriesFromKBMethods = uniqueList(
-        (knowledgeBase.methods || []).flatMap((q) =>
-          q.includes('{topic}')
-            ? topicVariants.map(value => q.replace('{topic}', value))
-            : [q]
-        )
-      );
-      methodQueriesFromKB.forEach(q => registerMethodQuery(q, { source: 'knowledge_base_domain' }));
-      methodQueriesFromKBMethods.forEach(q => registerMethodQuery(q, { source: 'knowledge_base_method' }));
-      methodCandidateQueries.forEach(q => registerMethodQuery(q, { source: 'llm_method_discovery' }));
-      const methodQueries = uniqueList([
-        ...methodQueriesBase,
-        ...methodQueriesFromKB,
-        ...methodQueriesFromKBMethods,
-        ...methodCandidateQueries
-      ]).slice(0, Math.max(maxMethodAgents, maxMethodAgents * maxRounds));
+      // Everything the red team reads: every finding's full text (no truncation).
+      const buildCritiqueInput = () => findingsRef.current.map((f: any) => `AGENT: ${f.source}\n${f.content}`).join('\n\n');
 
+      // --- PHASE 2: GAP-DRIVEN SEARCH ROUNDS ---
+      // Round 1 runs the planner's searches. After every round the red team (Phase 3) reads the
+      // findings and names the gaps that remain, each with a precise search; the next round runs
+      // exactly those searches. The loop ends when the red team finds no gaps. Leftover templates,
+      // saved domains and saved methods are never run as searches (they were planner ideas).
       logOperator(
         'PHASE 2: LOOP CONFIG',
-        forceExhaustion ? 'forceExhaustion enabled' : 'forceExhaustion disabled',
-        `minRounds ${minRounds}, maxRounds ${maxRounds}`,
-        `thresholds diminish>=${earlyStopDiminishingScore.toFixed(2)} novelty<=${earlyStopNoveltyRatio.toFixed(2)} newDomains<=${earlyStopNewDomains} newSources<=${earlyStopNewSources}`,
+        'gap-driven rounds',
+        `round 1 = planner searches; later rounds = red-team gap searches; Max Rounds setting ${maxRounds}`,
+        'the loop stops when the red team reports no gaps',
         'info'
       );
+      setPhaseCardState("2B", { status: "skipped", reason: "template method audit replaced by gap-driven rounds" });
+      setPhaseCardState("3B", { status: "skipped", reason: "template exhaustion scouts replaced by gap-driven rounds" });
 
-      const shouldStopAfterRound = (round: number, metrics: ExhaustionMetrics) => {
-        if (forceExhaustion) return false;
-        if (round < minRounds) return false;
-        if (metrics.queryNoveltyRatio < operatorTuningRef.current.noveltyFloor) {
-          queueExplainability(`round ${round}: novelty ${metrics.queryNoveltyRatio.toFixed(2)} below floor ${operatorTuningRef.current.noveltyFloor.toFixed(2)}; force exploration`);
-          return false;
-        }
-        if (metrics.diminishingReturnsScore < earlyStopDiminishingScore) return false;
-        const lowNovelty = metrics.queryNoveltyRatio <= earlyStopNoveltyRatio;
-        const lowSources = metrics.newSources <= earlyStopNewSources;
-        const lowDomains = metrics.newDomains <= earlyStopNewDomains;
-        return lowNovelty || (lowSources && lowDomains);
+      type PlannedSearch = { name: string; focus: string; initialQuery: string; priority?: number; role?: ModelRole };
+
+      const runSearchRound = async (phaseLabel: string, planned: PlannedSearch[], roundQueries: string[], roundSources: string[]) => {
+        const candidates = planned.map((search) => ({
+          item: search,
+          priority: typeof search.priority === 'number' ? search.priority : 0.5,
+          label: search.initialQuery
+        }));
+        const plan = planBudgetedCalls({ candidates, phase: phaseLabel, minSpacingMs: 250, maxSpacingMs: 1500 });
+        const runnable = plan.allowed.map(entry => entry.item);
+        const promises = runnable.map(async (search: PlannedSearch, index: number) => {
+          const delayMs = plan.spacingMs * index;
+          if (delayMs > 0) await wait(delayMs, signal);
+          ensureActive();
+          usedQueries.add(search.initialQuery);
+          roundQueries.push(search.initialQuery);
+          const agentId = generateId();
+          const agent: Agent = {
+            id: agentId,
+            name: search.name,
+            type: AgentType.RESEARCHER,
+            status: AgentStatus.SEARCHING,
+            task: search.focus,
+            reasoning: [`Starting Level 1 Search: ${search.initialQuery}`],
+            findings: [],
+            parentId: overseerId
+          };
+          addAgent(agent);
+          addLog(agentId, agent.name, `Deployed for: ${search.focus}`, 'info');
+          const result = await runDeepResearchWithGuards(
+            agentId,
+            agent.name,
+            phaseLabel,
+            search.focus,
+            search.initialQuery,
+            (msg) => addLog(agentId, agent.name, msg, 'info'),
+            search.role
+              ? { modelOverrides, role: search.role, signal }
+              : { modelOverrides, l1Role: 'deep_research_l1', l2Role: 'deep_research_l2', signal }
+          );
+          if (result.skipped) return;
+          roundSources.push(...result.sources.map(s => s.uri).filter(Boolean));
+          enqueueTaxonomyGrowth({ agentId, agentName: agent.name, focus: search.focus, resultText: result.text || '' });
+          const newFinding: Finding = {
+            source: agent.name,
+            content: result.text,
+            confidence: 0.9,
+            url: result.sources.map(s => s.uri).join(', ')
+          };
+          if (!result.failed) {
+            updateAgent(agentId, {
+              status: AgentStatus.COMPLETE,
+              findings: [newFinding],
+              reasoning: [`Indexed ${result.sources.length} sources`, `Data Volume: ${result.text.length} chars`]
+            });
+            addLog(agentId, agent.name, `Search complete. Sources Vetted: ${result.sources.length}`, 'success');
+          }
+          pushFinding({ ...newFinding, focus: search.focus, query: search.initialQuery, rawSources: result.sources, claims: result.claims } as any);
+        });
+        await runSafely(Promise.all(promises));
       };
 
+      let roundSearches: PlannedSearch[] = sectors as PlannedSearch[];
+      let unsearchedGaps: Array<{ name: string; task: string; query: string }> = [];
       let loopStopReason: string | null = null;
-      let loopStopDetail: string | null = null;
       let loopStopRound: number | null = null;
+      const critiqueRounds: Array<{ round: number; gapAnalysis: string; gaps: number }> = [];
 
       for (let round = 1; round <= maxRounds; round += 1) {
         ensureActive();
         applyCheckpointTuning("phase2");
+        const phaseLabel = `PHASE 2: DEEP DRILL (ROUND ${round}/${maxRounds})`;
         const roundQueries: string[] = [];
         const roundSources: string[] = [];
-        const roundSectors = round === 1 ? sectors : [];
-
-        if (roundSectors.length > 0) {
-          logOperator(
-            `PHASE 2: DEEP DRILL (ROUND ${round}/${maxRounds})`,
-            'run recursive analysis',
-            `spawn ${roundSectors.length} agents`,
-            `queries ${roundSectors.map(s => s.initialQuery).join(' | ')}`,
-            'action'
-          );
-          roundSectors.forEach((s: any) => roundQueries.push(s.initialQuery));
-          const sectorCandidates = roundSectors.map((sector: any) => ({
-            item: sector,
-            priority: typeof sector.priority === 'number' ? sector.priority : 0.3,
-            label: sector.initialQuery
-          }));
-          const sectorPlan = planBudgetedCalls({
-            candidates: sectorCandidates,
-            phase: `PHASE 2: DEEP DRILL (ROUND ${round}/${maxRounds})`,
-            minSpacingMs: 250,
-            maxSpacingMs: 1500
-          });
-          const runnableSectors = sectorPlan.allowed.map(entry => entry.item);
-          const overflowSectors = sectorPlan.skipped.map(entry => entry.item);
-
-          overflowSectors.forEach((sector: any) => {
-            const agentId = generateId();
-            const agent: Agent = {
-              id: agentId,
-              name: sector.name,
-              type: AgentType.RESEARCHER,
-              status: AgentStatus.SEARCHING,
-              task: sector.focus,
-              reasoning: [`Starting Level 1 Search: ${sector.initialQuery}`],
-              findings: [],
-              parentId: overseerId
-            };
-            addAgent(agent);
-            markAgentSkipped(
-              agentId,
-              agent.name,
-              (sectorPlan.limitingReason || 'latency_budget') as 'latency_budget' | 'external_call_budget',
-              `PHASE 2: DEEP DRILL (ROUND ${round}/${maxRounds})`,
-              sector.initialQuery
-            );
-          });
-
-          const agentPromises = runnableSectors.map(async (sector: any, index: number) => {
-            const delayMs = sectorPlan.spacingMs * index;
-            if (delayMs > 0) {
-              await wait(delayMs, signal);
-            }
-            ensureActive();
-
-            const agentId = generateId();
-            const agent: Agent = {
-              id: agentId,
-              name: sector.name,
-              type: AgentType.RESEARCHER,
-              status: AgentStatus.SEARCHING,
-              task: sector.focus,
-              reasoning: [`Starting Level 1 Search: ${sector.initialQuery}`],
-              findings: [],
-              parentId: overseerId
-            };
-            addAgent(agent);
-            addLog(agentId, agent.name, `Deployed for: ${sector.focus}`, 'info');
-
-            // The "10x" Loop: Broad -> Analyze -> verify -> verification searches
-            const result = await runDeepResearchWithGuards(
-              agentId,
-              agent.name,
-              `PHASE 2: DEEP DRILL (ROUND ${round}/${maxRounds})`,
-              sector.focus,
-              sector.initialQuery,
-              (msg) => addLog(agentId, agent.name, msg, 'info'),
-              { modelOverrides, l1Role: 'deep_research_l1', l2Role: 'deep_research_l2', signal }
-            );
-            if (result.skipped) {
-              return;
-            }
-            roundSources.push(...result.sources.map(s => s.uri).filter(Boolean));
-
-            enqueueTaxonomyGrowth({
-              agentId,
-              agentName: agent.name,
-              focus: sector.focus,
-              resultText: result.text || ''
-            });
-
-            const newFinding: Finding = {
-              source: agent.name,
-              content: result.text,
-              confidence: 0.9,
-              url: result.sources.map(s => s.uri).join(', ') // Store all URLs
-            };
-
-            updateAgent(agentId, {
-              status: AgentStatus.COMPLETE,
-              findings: [newFinding],
-              reasoning: [`Indexed ${result.sources.length} sources`, `Data Volume: ${result.text.length} chars`]
-            });
-
-            addLog(agentId, agent.name, `Sector Analysis Complete. Sources Vetted: ${result.sources.length}`, 'success');
-            pushFinding({ ...newFinding, ...{ rawSources: result.sources } } as any);
-          });
-
-          await runSafely(Promise.all(agentPromises));
-          if (agentOutcomes.ran > 0 && agentOutcomes.failed === agentOutcomes.ran) {
-            const summary = summarizeFailures(getUsageSnapshot());
-            failureContext = `all ${agentOutcomes.ran} research agents failed`;
-            throw new Error(summary?.message || 'every search call failed');
-          }
+        if (roundSearches.length === 0) {
+          loopStopReason = 'no searches planned';
+          loopStopRound = round;
+          break;
+        }
+        logOperator(
+          phaseLabel,
+          round === 1 ? 'run planner searches' : 'run red-team gap searches',
+          `spawn ${roundSearches.length} agents`,
+          `queries ${roundSearches.map(s => s.initialQuery).join(' | ')}`,
+          'action'
+        );
+        await runSearchRound(phaseLabel, roundSearches, roundQueries, roundSources);
+        if (agentOutcomes.ran > 0 && agentOutcomes.failed === agentOutcomes.ran) {
+          const summary = summarizeFailures(getUsageSnapshot());
+          failureContext = `all ${agentOutcomes.ran} research agents failed`;
+          throw new Error(summary?.message || 'every search call failed');
         }
 
-        const maxAdditionalAgents = Math.max(0, maxAgents - roundSectors.length);
-        const methodQueriesToRun = methodQueries
-          .filter(q => !usedQueries.has(q))
-          .slice(0, Math.min(maxAdditionalAgents, maxMethodAgents));
-        methodQueriesToRun.forEach(q => {
-          usedQueries.add(q);
-          roundQueries.push(q);
-        });
-
-        if (methodQueriesToRun.length > 0) {
-          logOperator(
-            `PHASE 2B: METHOD AUDIT (ROUND ${round}/${maxRounds})`,
-            'expand coverage with independent queries',
-            `spawn ${methodQueriesToRun.length} agents`,
-            `queries ${methodQueriesToRun.join(' | ')}`,
-            'action'
-          );
-          const methodCandidates = methodQueriesToRun.map((query) => ({
-            item: query,
-            priority: scoreMethodQuery(query),
-            label: query
-          }));
-          const methodPlan = planBudgetedCalls({
-            candidates: methodCandidates,
-            phase: `PHASE 2B: METHOD AUDIT (ROUND ${round}/${maxRounds})`,
-            minSpacingMs: 250,
-            maxSpacingMs: 1200
-          });
-          const runnableMethodQueries = methodPlan.allowed.map(entry => entry.item);
-          const overflowMethodQueries = methodPlan.skipped.map(entry => entry.item);
-
-          overflowMethodQueries.forEach((query: string, index: number) => {
-            const agentId = generateId();
-            const agent: Agent = {
-              id: agentId,
-              name: buildAgentNameForQuery(round === 1 ? 'Method Audit' : `Method Audit R${round}`, query, index),
-              type: AgentType.RESEARCHER,
-              status: AgentStatus.SEARCHING,
-              task: 'Independent method audit',
-              reasoning: [`Independent query: ${query}`],
-              findings: [],
-              parentId: overseerId
-            };
-            addAgent(agent);
-            markAgentSkipped(
-              agentId,
-              agent.name,
-              (methodPlan.limitingReason || 'latency_budget') as 'latency_budget' | 'external_call_budget',
-              `PHASE 2B: METHOD AUDIT (ROUND ${round}/${maxRounds})`,
-              query
-            );
-          });
-
-          const methodAgentPromises = runnableMethodQueries.map(async (query: string, index: number) => {
-            const delayMs = methodPlan.spacingMs * index;
-            if (delayMs > 0) {
-              await wait(delayMs, signal);
-            }
-            ensureActive();
-            const agentId = generateId();
-            const agent: Agent = {
-              id: agentId,
-              name: buildAgentNameForQuery(round === 1 ? 'Method Audit' : `Method Audit R${round}`, query, index),
-              type: AgentType.RESEARCHER,
-              status: AgentStatus.SEARCHING,
-              task: 'Independent method audit',
-              reasoning: [`Independent query: ${query}`],
-              findings: [],
-              parentId: overseerId
-            };
-            addAgent(agent);
-            addLog(agentId, agent.name, `Deployed for: ${query}`, 'info');
-
-            const result = await runDeepResearchWithGuards(
-              agentId,
-              agent.name,
-              `PHASE 2B: METHOD AUDIT (ROUND ${round}/${maxRounds})`,
-              'Independent method audit',
-              query,
-              (msg) => addLog(agentId, agent.name, msg, 'info'),
-              { modelOverrides, role: 'method_audit', signal }
-            );
-            if (result.skipped) {
-              return;
-            }
-            roundSources.push(...result.sources.map(s => s.uri).filter(Boolean));
-            enqueueTaxonomyGrowth({
-              agentId,
-              agentName: agent.name,
-              focus: 'Independent method audit',
-              resultText: result.text || ''
-            });
-            methodQuerySources.set(query, result.sources.map(s => s.uri));
-
-            const newFinding: Finding = {
-              source: agent.name,
-              content: result.text,
-              confidence: 0.85,
-              url: result.sources.map(s => s.uri).join(', ')
-            };
-
-            updateAgent(agentId, {
-              status: AgentStatus.COMPLETE,
-              findings: [newFinding],
-              reasoning: [`Indexed ${result.sources.length} sources`, `Data Volume: ${result.text.length} chars`]
-            });
-
-            addLog(agentId, agent.name, `Method Audit Complete. Sources Vetted: ${result.sources.length}`, 'success');
-            pushFinding({ ...newFinding, ...{ rawSources: result.sources } } as any);
-          });
-
-          await runSafely(Promise.all(methodAgentPromises));
-        } else if (round === 1) {
-          logOperator(
-            'PHASE 2B: METHOD AUDIT',
-            'agent cap reached',
-            'skip method audit',
-            `cap ${maxAgents}`,
-            'warning'
-          );
-        }
-
+        // Person questions: backfill missing source classes (gap-driven, as before).
         const individualCoverageBeforeVerification = selectedVerticalIds.includes('individual')
           ? computeIndividualSourceCoverage(
               collectRawSourcesFromFindings(findingsRef.current as Array<{ rawSources?: any[] }>),
@@ -3611,123 +3338,36 @@ export const useOverseer = () => {
               state: extractStateFromTopic(topic),
               domainHint: extractDomainFromTopic(topic),
               missingClasses: individualCoverageBeforeVerification.missing
-            })
-              .filter((query) => !usedQueries.has(query))
-              .slice(0, Math.min(3, maxMethodAgents))
+            }).filter((query) => !usedQueries.has(query))
           : [];
         if (verificationQueriesToRun.length > 0) {
+          const laneLabel = `PHASE 2C: VERIFICATION LANE (ROUND ${round}/${maxRounds})`;
           logOperator(
-            `PHASE 2C: VERIFICATION LANE (ROUND ${round}/${maxRounds})`,
+            laneLabel,
             'backfill missing source classes',
             `spawn ${verificationQueriesToRun.length} agents`,
             `missing ${individualCoverageBeforeVerification?.missing.join(', ')} | queries ${verificationQueriesToRun.join(' | ')}`,
             'action'
           );
-          const verificationCandidates = verificationQueriesToRun.map((query) => ({
-            item: query,
-            priority: scoreMethodQuery(query),
-            label: query
-          }));
-          const verificationPlan = planBudgetedCalls({
-            candidates: verificationCandidates,
-            phase: `PHASE 2C: VERIFICATION LANE (ROUND ${round}/${maxRounds})`,
-            minSpacingMs: 250,
-            maxSpacingMs: 1200
-          });
-          const runnableVerificationQueries = verificationPlan.allowed.map(entry => entry.item);
-          const skippedVerificationQueries = verificationPlan.skipped.map(entry => entry.item);
-
-          skippedVerificationQueries.forEach((query: string, index: number) => {
-            const agentId = generateId();
-            const agentName = buildAgentNameForQuery(`Verification R${round}`, query, index);
-            const agent: Agent = {
-              id: agentId,
-              name: agentName,
-              type: AgentType.RESEARCHER,
-              status: AgentStatus.SEARCHING,
-              task: 'Source-class verification',
-              reasoning: [`Verification query: ${query}`],
-              findings: [],
-              parentId: overseerId
-            };
-            addAgent(agent);
-            markAgentSkipped(
-              agentId,
-              agentName,
-              (verificationPlan.limitingReason || 'latency_budget') as 'latency_budget' | 'external_call_budget',
-              `PHASE 2C: VERIFICATION LANE (ROUND ${round}/${maxRounds})`,
-              query
-            );
-          });
-
-          const verificationAgentPromises = runnableVerificationQueries.map(async (query: string, index: number) => {
-            const delayMs = verificationPlan.spacingMs * index;
-            if (delayMs > 0) {
-              await wait(delayMs, signal);
-            }
-            ensureActive();
-            usedQueries.add(query);
-            roundQueries.push(query);
-
-            const agentId = generateId();
-            const agentName = buildAgentNameForQuery(`Verification R${round}`, query, index);
-            const agent: Agent = {
-              id: agentId,
-              name: agentName,
-              type: AgentType.RESEARCHER,
-              status: AgentStatus.SEARCHING,
-              task: 'Source-class verification',
-              reasoning: [`Verification query: ${query}`],
-              findings: [],
-              parentId: overseerId
-            };
-            addAgent(agent);
-            addLog(agentId, agentName, `Deployed for: ${query}`, 'info');
-
-            const result = await runDeepResearchWithGuards(
-              agentId,
-              agentName,
-              `PHASE 2C: VERIFICATION LANE (ROUND ${round}/${maxRounds})`,
-              'Source-class verification',
-              query,
-              (msg) => addLog(agentId, agentName, msg, 'info'),
-              { modelOverrides, role: 'method_audit', signal }
-            );
-            if (result.skipped) {
-              return;
-            }
-            roundSources.push(...result.sources.map(s => s.uri).filter(Boolean));
-            const newFinding: Finding = {
-              source: agentName,
-              content: result.text,
-              confidence: 0.82,
-              url: result.sources.map(s => s.uri).join(', ')
-            };
-            updateAgent(agentId, {
-              status: AgentStatus.COMPLETE,
-              findings: [newFinding],
-              reasoning: [`Indexed ${result.sources.length} sources`, `Data Volume: ${result.text.length} chars`]
-            });
-            addLog(agentId, agentName, `Verification lane complete. Sources Vetted: ${result.sources.length}`, 'success');
-            pushFinding({ ...newFinding, ...{ rawSources: result.sources } } as any);
-          });
-
-          await runSafely(Promise.all(verificationAgentPromises));
-        }
-
-        if (roundQueries.length === 0) {
-          loopStopReason = 'no queries remaining';
-          loopStopDetail = 'no sector or method queries available';
-          loopStopRound = round;
-          break;
+          await runSearchRound(
+            laneLabel,
+            verificationQueriesToRun.map((query, index) => ({
+              name: buildAgentNameForQuery(`Verification R${round}`, query, index),
+              focus: 'Source-class verification',
+              initialQuery: query,
+              role: 'method_audit' as ModelRole
+            })),
+            roundQueries,
+            roundSources
+          );
         }
 
         const metrics = recordExhaustionRound(exhaustionTracker, `round_${round}`, roundQueries, roundSources);
         logOperator(
-          `PHASE 2: EXHAUSTION METRICS (ROUND ${round}/${maxRounds})`,
-          'evaluate stop thresholds',
+          `PHASE 2: ROUND METRICS (ROUND ${round}/${maxRounds})`,
+          'record novelty (display only; the loop stops on gaps, not on these numbers)',
           `novelty ${metrics.queryNoveltyRatio.toFixed(2)} newDomains ${metrics.newDomains}/${metrics.totalDomains} newSources ${metrics.newSources}/${metrics.totalSources}`,
-          `diminishing ${metrics.diminishingReturnsScore.toFixed(2)} queries ${metrics.uniqueQueries}/${metrics.totalQueries}`,
+          `queries ${metrics.uniqueQueries}/${metrics.totalQueries}`,
           'info'
         );
         const roundDomains = uniqueList(roundSources.map((uri) => normalizeDomain(uri)).filter(Boolean));
@@ -3743,368 +3383,76 @@ export const useOverseer = () => {
           elapsedMs: Date.now() - runStartedAt,
           status: "running"
         });
-        updateSnapshot({
-          preferredHitRate: clamp01(preferredHitRate)
-        });
-        const baseStop = shouldStopAfterRound(round, metrics);
-        if (baseStop) {
-          const verticalGate = evaluateVerticalExhaustion({
-            topic,
-            selectedVerticalIds,
-            nameVariants,
-            usedQueries,
-            findings: findingsRef.current as Array<{ content?: string; rawSources?: any[] }>,
-            addressLike: isAddressLike(topic),
-            companyDomainHint,
-            brandDomainHint
-          });
-          if (verticalGate.blockEarlyStop) {
-            logOperator(
-              'PHASE 2: EXHAUSTION GATE',
-              'override early stop',
-              'continue search',
-              verticalGate.reasons.join(' | '),
-              'info'
-            );
-            continue;
-          }
-          const individualCoverageGate = selectedVerticalIds.includes('individual')
-            ? computeIndividualSourceCoverage(
-                collectRawSourcesFromFindings(findingsRef.current as Array<{ rawSources?: any[] }>),
-                INDIVIDUAL_SOURCE_CLASS_MINIMUMS
-              )
-            : null;
-          if (individualCoverageGate && !individualCoverageGate.meetsAll) {
-            const detail = [
-              `missing ${individualCoverageGate.missing.join(', ')}`,
-              `official ${individualCoverageGate.counts.official}/${INDIVIDUAL_SOURCE_CLASS_MINIMUMS.official}`,
-              `news ${individualCoverageGate.counts.news}/${INDIVIDUAL_SOURCE_CLASS_MINIMUMS.news}`,
-              `social ${individualCoverageGate.counts.social}/${INDIVIDUAL_SOURCE_CLASS_MINIMUMS.social}`
-            ].join(' | ');
-            logOperator(
-              'PHASE 2: SOURCE-COVERAGE GATE',
-              'override early stop',
-              'continue verification lane',
-              detail,
-              'warning'
-            );
-            continue;
-          } else {
-            loopStopReason = 'early stop thresholds met';
-            loopStopDetail = `round ${round} met novelty/domains/sources thresholds`;
-            loopStopRound = round;
-            break;
-          }
+        updateSnapshot({ preferredHitRate: clamp01(preferredHitRate) });
+
+        // --- PHASE 3: RED TEAM (after every round) ---
+        updateAgent(overseerId, { status: AgentStatus.ANALYZING });
+        const redTeamLabel = `PHASE 3: RED TEAM (AFTER ROUND ${round})`;
+        logOperator(redTeamLabel, 'audit for contradictions + gaps', 'read every finding of the run', undefined, 'action');
+        const critiqueContext = [
+          researchContextText,
+          `Searches already run (do not repeat them): ${Array.from(usedQueries).join(' | ') || 'none'}`
+        ].join('\n');
+        const critique = await runSafely(critiqueAndFindGaps(
+          topic,
+          buildCritiqueInput(),
+          critiqueContext,
+          modelOverrides,
+          requestOptions
+        ));
+        if (critique?.error) {
+          logOperator(redTeamLabel, 'red-team call failed', 'no gap searches this round', String(critique.error), 'error');
         }
-      }
-
-      if (!loopStopReason) {
-        loopStopReason = 'max rounds reached';
-        loopStopDetail = `completed ${maxRounds} rounds`;
-        loopStopRound = maxRounds;
-      }
-      if (loopStopReason) {
-        const detail = loopStopRound ? `${loopStopDetail || ''} (round ${loopStopRound})`.trim() : (loopStopDetail || undefined);
+        const gaps = normalizeCritiqueGaps(critique).filter(gap => !usedQueries.has(gap.query));
+        critiqueRounds.push({ round, gapAnalysis: String(critique?.gapAnalysis || ''), gaps: gaps.length });
+        if (gaps.length === 0) {
+          logOperator(redTeamLabel, 'no remaining gaps', 'stop searching', String(critique?.gapAnalysis || '') || undefined, 'success');
+          loopStopReason = 'red team found no remaining gaps';
+          loopStopRound = round;
+          break;
+        }
         logOperator(
-          'PHASE 2: LOOP EXIT',
-          loopStopReason,
-          'halt additional rounds',
-          detail,
-          'info'
+          redTeamLabel,
+          `${gaps.length} gap(s) found`,
+          round < maxRounds ? `run ${gaps.length} gap searches in round ${round + 1}` : 'Max Rounds reached',
+          `${String(critique?.gapAnalysis || '')} | ${gaps.map(g => `${g.name}: ${g.query}`).join(' | ')}`,
+          'warning'
         );
-      }
-
-      // --- PHASE 3: CROSS-EXAMINATION (GAP FILL) ---
-      updateAgent(overseerId, { status: AgentStatus.ANALYZING });
-      logOperator(
-        'PHASE 3: RED TEAM',
-        'audit for contradictions + gaps',
-        'analyze aggregate findings with taxonomy context',
-        undefined,
-        'action'
-      );
-      
-      const allFindingsText = findingsRef.current.map(f => f.content).join('\n');
-      const critique = await runSafely(critiqueAndFindGaps(
-        topic,
-        allFindingsText,
-        researchContextText,
-        modelOverrides,
-        requestOptions
-      ));
-      const latestMetrics = exhaustionTracker.rounds[exhaustionTracker.rounds.length - 1];
-      const exhaustionScore = latestMetrics ? computeExhaustionScore(latestMetrics) : 0;
-      const isExhausted = latestMetrics ? exhaustionScore >= earlyStopDiminishingScore : false;
-
-      if ((forceExhaustion || !isExhausted) && critique.newMethod) {
-         logOperator(
-           'PHASE 3: RED TEAM',
-           'gap detected',
-           'spawn gap-fill agent',
-           critique.gapAnalysis || 'gap identified',
-           'warning'
-         );
-
-         const gapQuery = critique.newMethod.query;
-         registerMethodQuery(gapQuery, { source: 'llm_method_discovery' });
-         const gapPlan = planBudgetedCalls({
-           candidates: [{ item: critique.newMethod, priority: scoreMethodQuery(gapQuery), label: gapQuery }],
-           phase: 'PHASE 3: RED TEAM',
-           minSpacingMs: 250,
-           maxSpacingMs: 1200
-         });
-
-         if (gapPlan.allowed.length === 0) {
-           const gapAgentId = generateId();
-           const gapAgent: Agent = {
-             id: gapAgentId,
-             name: `Gap Hunter: ${critique.newMethod.name}`,
-             type: AgentType.RESEARCHER,
-             status: AgentStatus.SEARCHING,
-             task: critique.newMethod.task,
-             reasoning: [`Targeting Blindspot: ${gapQuery}`],
-             findings: [],
-             parentId: overseerId
-           };
-           addAgent(gapAgent);
-           markAgentSkipped(
-             gapAgentId,
-             gapAgent.name,
-             (gapPlan.limitingReason || 'latency_budget') as 'latency_budget' | 'external_call_budget',
-             'PHASE 3: RED TEAM',
-             gapQuery
-           );
-           usedQueries.add(gapQuery);
-         } else {
-           const gapAgentId = generateId();
-           const gapAgent: Agent = {
-             id: gapAgentId,
-             name: `Gap Hunter: ${critique.newMethod.name}`,
-             type: AgentType.RESEARCHER,
-             status: AgentStatus.SEARCHING,
-             task: critique.newMethod.task,
-             reasoning: [`Targeting Blindspot: ${gapQuery}`],
-             findings: [],
-             parentId: overseerId
-           };
-           addAgent(gapAgent);
-
-           const gapSources: string[] = [];
-           if (gapPlan.spacingMs > 0) {
-             await wait(gapPlan.spacingMs, signal);
-           }
-           const gapResult = await runDeepResearchWithGuards(
-             gapAgentId,
-             gapAgent.name,
-             'PHASE 3: RED TEAM',
-             critique.newMethod.task,
-             gapQuery,
-             (msg) => addLog(gapAgentId, gapAgent.name, msg, 'info'),
-             { modelOverrides, role: 'gap_hunter', signal }
-           );
-           usedQueries.add(gapQuery);
-           if (gapResult.skipped) {
-             logOperator(
-               'PHASE 3: RED TEAM',
-               'gap fill skipped',
-               'performance guardrail hit',
-               gapResult.skipReason || 'guardrail',
-               'warning'
-             );
-           } else {
-             gapSources.push(...gapResult.sources.map(s => s.uri).filter(Boolean));
-
-             enqueueTaxonomyGrowth({
-               agentId: gapAgentId,
-               agentName: gapAgent.name,
-               focus: critique.newMethod.task,
-               resultText: gapResult.text || ''
-             });
-
-             const gapFinding = {
-               source: gapAgent.name,
-               content: gapResult.text,
-               confidence: 0.9,
-               rawSources: gapResult.sources
-             };
-             updateAgent(gapAgentId, { status: AgentStatus.COMPLETE });
-             pushFinding(gapFinding as any);
-             recordExhaustionRound(
-               exhaustionTracker,
-               'gap_fill',
-               [gapQuery],
-               gapSources
-             );
-           }
-         }
-      } else if (critique.newMethod) {
-        logOperator(
-          'PHASE 3: RED TEAM',
-          'gap detected but exhaustion high',
-          'skip gap-fill agent',
-          `exhaustionScore ${exhaustionScore.toFixed(2)}`,
-          'info'
-        );
-      } else {
-        logOperator(
-          'PHASE 3: RED TEAM',
-          'no critical gaps detected',
-          'proceed to exhaustion test',
-          `exhaustionScore ${exhaustionScore.toFixed(2)}`,
-          'success'
-        );
-      }
-
-      // --- PHASE 3B: EXHAUSTION TEST (INDEPENDENT SEARCH) ---
-      applyCheckpointTuning("phase3b");
-      const currentSources = findingsRef.current.flatMap((f: any) => f.rawSources || []);
-      const currentDomainCount = new Set(currentSources.map((s: any) => normalizeDomain(s.uri))).size;
-      const shouldExhaust =
-        forceExhaustion ||
-        !isExhausted ||
-        currentDomainCount < Math.max(6, Math.floor(minAgents / 2));
-
-      if (shouldExhaust) {
-        const remainingCapacity = Math.max(0, maxAgents - findingsRef.current.length);
-        const exhaustTemplates = isAddressLike(topic) ? METHOD_TEMPLATES_ADDRESS : METHOD_TEMPLATES_GENERAL;
-        const exhaustBase = tacticPackQueries.length > 0
-          ? tacticPackQueries
-          : uniqueList(exhaustTemplates.flatMap(t => topicVariants.map(value => t.replace('{topic}', value))));
-        const exhaustFromDomains = uniqueList(
-          topicVariants.flatMap(value => knowledgeBase.domains.map(d => `site:${d} ${value}`))
-        );
-        const exhaustFromMethods = uniqueList(
-          (knowledgeBase.methods || []).flatMap((q) =>
-            q.includes('{topic}')
-              ? topicVariants.map(value => q.replace('{topic}', value))
-              : [q]
-          )
-        );
-        const exhaustQueries = uniqueList([...exhaustBase, ...exhaustFromDomains, ...exhaustFromMethods])
-          .filter(q => !usedQueries.has(q))
-          .slice(0, Math.min(remainingCapacity, maxMethodAgents));
-
-        if (exhaustQueries.length > 0) {
+        if (round === maxRounds) {
+          unsearchedGaps = gaps;
           logOperator(
-            'PHASE 3B: EXHAUSTION TEST',
-            'validate completeness',
-            `spawn ${exhaustQueries.length} scouts`,
-            `queries ${exhaustQueries.join(' | ')}`,
-            'action'
-          );
-          const exhaustCandidates = exhaustQueries.map((query) => {
-            if (!methodQueryMeta.has(query)) {
-              registerMethodQuery(query, { source: 'method_template_fallback' });
-            }
-            return { item: query, priority: scoreMethodQuery(query), label: query };
-          });
-          const exhaustPlan = planBudgetedCalls({
-            candidates: exhaustCandidates,
-            phase: 'PHASE 3B: EXHAUSTION TEST',
-            minSpacingMs: 350,
-            maxSpacingMs: 1200
-          });
-          const runnableQueries = exhaustPlan.allowed.map(entry => entry.item);
-          const overflowQueries = exhaustPlan.skipped.map(entry => entry.item);
-          const executedQueries: string[] = [];
-          const phase3BSources: string[] = [];
-
-          overflowQueries.forEach((query: string, index: number) => {
-            const agentId = generateId();
-            const agent: Agent = {
-              id: agentId,
-              name: buildAgentNameForQuery('Exhaustion Scout', query, index),
-              type: AgentType.RESEARCHER,
-              status: AgentStatus.SEARCHING,
-              task: 'Exhaustion test',
-              reasoning: [`Independent query: ${query}`],
-              findings: [],
-              parentId: overseerId
-            };
-            addAgent(agent);
-            markAgentSkipped(
-              agentId,
-              agent.name,
-              (exhaustPlan.limitingReason || 'latency_budget') as 'latency_budget' | 'external_call_budget',
-              'PHASE 3B: EXHAUSTION TEST',
-              query
-            );
-            usedQueries.add(query);
-          });
-
-          const exhaustPromises = runnableQueries.map(async (query: string, index: number) => {
-            const delayMs = exhaustPlan.spacingMs * index;
-            if (delayMs > 0) {
-              await wait(delayMs, signal);
-            }
-            ensureActive();
-            const agentId = generateId();
-            const agent: Agent = {
-              id: agentId,
-              name: buildAgentNameForQuery('Exhaustion Scout', query, index),
-              type: AgentType.RESEARCHER,
-              status: AgentStatus.SEARCHING,
-              task: 'Exhaustion test',
-              reasoning: [`Independent query: ${query}`],
-              findings: [],
-              parentId: overseerId
-            };
-            addAgent(agent);
-            addLog(agentId, agent.name, `Deployed for: ${query}`, 'info');
-
-            const result = await runDeepResearchWithGuards(
-              agentId,
-              agent.name,
-              'PHASE 3B: EXHAUSTION TEST',
-              'Exhaustion test',
-              query,
-              (msg) => addLog(agentId, agent.name, msg, 'info'),
-              { modelOverrides, role: 'exhaustion_scout', signal }
-            );
-            usedQueries.add(query);
-            if (result.skipped) {
-              return;
-            }
-            executedQueries.push(query);
-            phase3BSources.push(...result.sources.map(s => s.uri).filter(Boolean));
-            enqueueTaxonomyGrowth({
-              agentId,
-              agentName: agent.name,
-              focus: 'Exhaustion test',
-              resultText: result.text || ''
-            });
-            methodQuerySources.set(query, result.sources.map(s => s.uri));
-
-            const newFinding: Finding = {
-              source: agent.name,
-              content: result.text,
-              confidence: 0.85,
-              url: result.sources.map(s => s.uri).join(', ')
-            };
-
-            updateAgent(agentId, {
-              status: AgentStatus.COMPLETE,
-              findings: [newFinding],
-              reasoning: [`Indexed ${result.sources.length} sources`, `Data Volume: ${result.text.length} chars`]
-            });
-
-            addLog(agentId, agent.name, `Exhaustion Scout Complete. Sources Vetted: ${result.sources.length}`, 'success');
-            pushFinding({ ...newFinding, ...{ rawSources: result.sources } } as any);
-          });
-
-          await runSafely(Promise.all(exhaustPromises));
-          if (executedQueries.length > 0) {
-            recordExhaustionRound(exhaustionTracker, 'exhaustion_test', executedQueries, phase3BSources);
-          }
-        } else {
-          logOperator(
-            'PHASE 3B: EXHAUSTION TEST',
-            'no remaining unique methods',
-            'skip exhaustion scouts',
-            undefined,
+            redTeamLabel,
+            `${gaps.length} gap(s) NOT searched: Max Rounds setting (${maxRounds}) reached`,
+            'listed in the report as open gaps; raise Max Rounds to search them',
+            gaps.map(g => g.query).join(' | '),
             'warning'
           );
+          loopStopReason = 'max rounds reached with open gaps';
+          loopStopRound = round;
+          break;
         }
+        roundSearches = gaps.map(gap => ({
+          name: `Gap Hunter: ${gap.name}`,
+          focus: gap.task,
+          initialQuery: gap.query,
+          priority: 0.8,
+          role: 'gap_hunter' as ModelRole
+        }));
+      }
+      logOperator(
+        'PHASE 2: LOOP EXIT',
+        loopStopReason || 'rounds complete',
+        'halt additional rounds',
+        loopStopRound ? `round ${loopStopRound}` : undefined,
+        'info'
+      );
+      if (unsearchedGaps.length > 0) {
+        pushFinding({
+          source: 'Red Team (open gaps)',
+          content: `OPEN GAPS NOT SEARCHED (Max Rounds setting ${maxRounds} reached). Report these as open questions, not as findings:\n${unsearchedGaps.map(g => `- ${g.name}: ${g.task} (suggested search: ${g.query})`).join('\n')}`,
+          confidence: 0,
+          rawSources: []
+        } as any);
       }
 
       // --- PHASE 3C: OPEN DATA PARCEL RESOLUTION (ADDRESS-LIKE) ---
@@ -4256,8 +3604,12 @@ export const useOverseer = () => {
           );
           const profileResult = await runSafely(cityProfile.run({
             address: topic,
-            jurisdiction
+            jurisdiction,
+            log: (message) => logOperator(phaseLabel, 'open data', message, undefined, /INCOMPLETE|UNAVAILABLE|SCHEMA|failed|error/i.test(message) ? 'warning' : 'info')
           }));
+          if (profileResult && Array.isArray((profileResult as any).attachments)) {
+            openDataAttachments.push(...(profileResult as any).attachments);
+          }
           if (profileResult && typeof profileResult === 'object') {
             cityProfileDataGaps = Array.isArray((profileResult as any).dataGaps) ? (profileResult as any).dataGaps : [];
             const profileSources = Array.isArray((profileResult as any).sources) ? (profileResult as any).sources : [];
@@ -4272,8 +3624,7 @@ export const useOverseer = () => {
               pushFinding({ ...profileFinding, rawSources: profileSources } as any);
               const attemptSummary = Array.isArray((profileResult as any).queryAttempts)
                 ? (profileResult as any).queryAttempts
-                  .slice(0, 4)
-                  .map((entry: any) => `${entry.datasetId || 'unknown'}:${entry.queryType || 'query'}:${entry.matched ?? 0}`)
+                  .map((entry: any) => `${entry.datasetTitle || entry.datasetId || 'unknown'} ${entry.queryType || 'query'}: ${entry.matched ?? 0}${entry.expected !== undefined ? ` of ${entry.expected}` : ''} rows${entry.error ? ` (${entry.error})` : ''}`)
                   .join(' | ')
                 : undefined;
               logOperator(
@@ -4286,8 +3637,7 @@ export const useOverseer = () => {
             } else {
               const attemptSummary = Array.isArray((profileResult as any).queryAttempts)
                 ? (profileResult as any).queryAttempts
-                  .slice(0, 4)
-                  .map((entry: any) => `${entry.datasetId || 'unknown'}:${entry.queryType || 'query'}:${entry.matched ?? 0}`)
+                  .map((entry: any) => `${entry.datasetTitle || entry.datasetId || 'unknown'} ${entry.queryType || 'query'}: ${entry.matched ?? 0}${entry.expected !== undefined ? ` of ${entry.expected}` : ''} rows${entry.error ? ` (${entry.error})` : ''}`)
                   .join(' | ')
                 : undefined;
               logOperator(
@@ -4520,9 +3870,8 @@ export const useOverseer = () => {
               }
 
               const resultText = result.text || '';
-              const trimmedText = resultText.length > EVIDENCE_RECOVERY_MAX_TEXT_CHARS
-                ? `${resultText.slice(0, EVIDENCE_RECOVERY_MAX_TEXT_CHARS)}\n...[truncated]`
-                : resultText;
+              // Full text (no 12,000-character cut).
+              const trimmedText = resultText;
               if (allowEvidenceRecoveryCache) {
                 evidenceRecoveryCache[cacheKey] = {
                   text: trimmedText,
@@ -4768,7 +4117,15 @@ export const useOverseer = () => {
         preferredSources,
         operatorTuningRef.current.authorityFloor,
         modelOverrides,
-        requestOptions
+        requestOptions,
+        {
+          questionType: understanding.questionType,
+          subject: searchSubject,
+          alternatives: understanding.alternatives,
+          timeSensitive: understanding.timeSensitive,
+          ambiguityNote: understanding.ambiguityNote,
+          addressLike
+        }
       ));
       const rawText = (finalReportData as any)?.__rawText;
       if (rawText) {
@@ -5268,6 +4625,7 @@ export const useOverseer = () => {
         ...reportWithDiagnostics,
         propertyDossier: propertyDossier ?? undefined,
         runCost: finalUsage,
+        attachments: openDataAttachments.length > 0 ? openDataAttachments : undefined,
         query: topic,
         completedAt: Date.now()
       });

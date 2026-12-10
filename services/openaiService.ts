@@ -29,6 +29,7 @@ import { fetchSocrataDiscoveryRag, fetchSocrataSodaRag } from "./socrataRagClien
 import { recordAiFailure, recordDuplicateSearchReused, recordOpenAIResponse } from "./usageLedger";
 import { SearchDedupe } from "./searchDedupe";
 import { buildClassifierPrompt, extractQueryList, type ClassifierTaxonomyEntry } from "./queryUnderstanding";
+import { buildAnswerLayout, type AnswerContext } from "./answerLayout";
 
 const OPENAI_API_URL = "https://api.openai.com/v1/responses";
 import { resolveProxyBaseUrl } from "./proxyBaseUrl";
@@ -398,24 +399,32 @@ export const generateSectorAnalysis = async (
       .map((hit) => `- [${hit.id}${hit.doc_id ? `|${hit.doc_id}` : ""}] ${hit.text}`)
       .join("\n");
   };
-  const [discoveryRag, sodaRag] = await Promise.all([
-    fetchSocrataDiscoveryRag().catch(() => []),
-    fetchSocrataSodaRag().catch(() => [])
-  ]);
-
-  const prompt = `
-    Topic: "${topic}"
-    Current Date: ${currentDate}
-    Research Context (taxonomy + blueprint):
-    ${contextText || "none"}
-
+  // The Socrata API reference is only useful for address/property topics; for other topics it was
+  // noise that asked the model for API calls nothing executes.
+  const includeSocrata = isAddressLike(topic);
+  const [discoveryRag, sodaRag] = includeSocrata
+    ? await Promise.all([
+      fetchSocrataDiscoveryRag().catch(() => []),
+      fetchSocrataSodaRag().catch(() => [])
+    ])
+    : [[], []];
+  const socrataBlock = includeSocrata
+    ? `
     Socrata RAG Reference (use ONLY if you propose Socrata discovery or SODA requests):
     Discovery API:
     ${formatRagHits(discoveryRag)}
 
     SODA API:
     ${formatRagHits(sodaRag)}
+`
+    : "";
 
+  const prompt = `
+    Topic: "${topic}"
+    Current Date: ${currentDate}
+    Research Context (taxonomy + blueprint):
+    ${contextText || "none"}
+${socrataBlock}
     You are the Research Director. We need a 360-degree view of this topic.
     Break this topic down into the DISTINCT SECTORS or DIMENSIONS it genuinely needs, each requiring separate
     investigation: a narrow factual question usually needs 3-6, a broad topic 8-12. Do not add a sector whose
@@ -426,13 +435,16 @@ export const generateSectorAnalysis = async (
     Do NOT just give generic names. Make the tasks specific and include a concrete initialQuery for each sector.
     Each initialQuery is sent verbatim to a web search engine: write it as a precise search query built
     from the subject and specific terms (names, dates, places, numbers), never the user's whole question.
-    Ensure sectors collectively cover blueprint fields and key taxonomy subtopics.
-    If you include any Socrata discovery or SODA requests in an initialQuery, you MUST first consult the RAG reference above.
-    Cite the exact parameter rules and endpoint format from the RAG in the sector output and include \`ragEvidence\` with the chunk ids you used (e.g., ["section-purpose-1"]).
-    If the RAG reference is "none", do NOT propose Socrata discovery or SODA requests.
+    Ensure sectors collectively cover blueprint fields and key taxonomy subtopics that matter for this question.
+    The context lists "Search ideas" from templates and earlier runs. They are ideas only: adapt the ones
+    that fit this question into precise queries, and ignore the rest (for example, book/film review sites
+    do not fit a question about car repair shops). List every idea you used or adapted in "ideasUsed",
+    copied exactly as written in the context.
+    If the context includes open-data results, do not plan searches for facts they already answer;
+    plan searches for what they do not cover.
 
     Return JSON with this shape:
-    { "sectors": [{ "name": string, "focus": string, "initialQuery": string }], "reasoning": string }
+    { "sectors": [{ "name": string, "focus": string, "initialQuery": string }], "ideasUsed": string[], "reasoning": string }
   `;
 
   try {
@@ -694,22 +706,25 @@ export const critiqueAndFindGaps = async (
     CRITICAL RULE: Trust external data (search results) over your internal training data for dates/events after 2023.
 
     CHECKLIST:
-    1. Are there conflicting numbers?
+    1. Are there conflicting numbers or claims? (A conflict needs a search that settles it.)
     2. Did we only find positive news? (We need the negatives).
     3. Is there a "Competitor" or "Alternative" we completely missed?
-    4. Are any blueprint fields or taxonomy subtopics still missing?
+    4. Is any part of the user's question still unanswered, or any blueprint field that matters for it missing?
 
-    If MAJOR gaps, propose a specific gap-fill search (a precise web search query).
+    List EVERY gap that matters for answering the user's request, each with one precise web search
+    query that would fill it. Write queries neutrally: name the entity and the attribute, never the
+    value being checked. Do not repeat a search listed under "Searches already run". If nothing
+    important is missing, return an empty list.
 
     Return JSON only, with this shape:
-    { "isExhaustive": boolean, "gapAnalysis": string, "newMethod": { "name": string, "task": string, "query": string } | null }
+    { "isExhaustive": boolean, "gapAnalysis": string, "gaps": [{ "name": string, "task": string, "query": string }] }
   `;
 
   try {
     return await jsonRequest(model, prompt, options);
   } catch (error) {
     if ((error as any)?.name === 'AbortError') throw error;
-    return { isExhaustive: true, gapAnalysis: "Critique failed (AI call error); gap fill not run.", error: toSafeErrorMessage(error) };
+    return { isExhaustive: true, gapAnalysis: "Critique failed (AI call error); gap fill not run.", gaps: [], error: toSafeErrorMessage(error) };
   }
 };
 
@@ -720,7 +735,8 @@ export const synthesizeGrandReport = async (
   preferredSources: string[] = [],
   authorityFloor: number = 70,
   modelOverrides?: ModelOverrides,
-  options?: RequestOptions
+  options?: RequestOptions,
+  answerContext?: AnswerContext
 ) => {
   ensureOpenAIReady();
   const model = resolveRoleModel('synthesis', modelOverrides);
@@ -730,8 +746,7 @@ export const synthesizeGrandReport = async (
   // Combine huge amount of text
   const combinedText = allFindings.map(f => `
     AGENT: ${f.source}
-    FOCUS: ${f.focus}
-    RAW DATA: ${f.content}
+    ${f.focus ? `FOCUS: ${f.focus}\n    ` : ""}${f.query ? `SEARCH: ${f.query}\n    ` : ""}RAW DATA: ${f.content}
   `).join("\n====================\n");
 
   const preferredSourcesText = preferredSources.length > 0
@@ -767,16 +782,11 @@ export const synthesizeGrandReport = async (
     1. **NO FLUFF**. Every sentence must convey a fact or analysis.
     2. **CLAIM-LEVEL CITATIONS REQUIRED**. Every sentence with a factual claim must end with one or more inline URL citations from public, report-backed sources. Do not rely on section-level citations or the bibliography alone.
     3. **BIBLIOGRAPHY IS MANDATORY**. Prefer preferred/historical sources when available, but include other public sources if necessary and explicitly identify them as emerging/non-preferred in narrative language.
-    4. **COMPARE & CONTRAST**. Do not just list facts. Compare Option A vs Option B with numbers.
-    5. **SOURCE PRIORITY**: Prefer higher-authority sources (government/official > quasi-official > aggregator > social) and the most recent evidence. When sources conflict, prioritize authority first, then recency. Favor sources with authority score >= ${Math.max(0, Math.min(100, authorityFloor))}.
-    6. **HYPOTHESIS**: Based on the data, what is the strongest conclusion?
+    4. **ANSWER THE QUESTION ASKED**, in the layout below for its question type. Compare options only when the question compares options.
+    5. **SOURCE PRIORITY**: Prefer higher-authority sources (government/official > quasi-official > aggregator > social) and the most recent evidence. When sources conflict, prioritize authority first, then recency, and SHOW the conflict (both sources) instead of hiding it. Favor sources with authority score >= ${Math.max(0, Math.min(100, authorityFloor))}.
+    6. **OPEN DATA**: records from official open-data APIs are primary sources; cite their dataset URL and give record counts exactly as stated ("N of N records").
 
-    STRUCTURE:
-    - **Executive Brief**: The bottom line (Verdict).
-    - **Key Metrics Table**: A Markdown table comparing key options/entities.
-    - **Sector Analysis**: Deep dive into the dimensions found (Economic, Technical, etc).
-    - **Consensus & Conflicts**: What do sources agree on? Where do they disagree?
-    - **Master Bibliography**: List of distinct URLs referenced.
+    ${buildAnswerLayout({ ...(answerContext || {}), addressLike: isAddressLike(topic) })}
     - **Visualizations (optional)**: If a chart or image would clarify the data, include a \`visualizations\` array.
       Chart schema: { type: "bar"|"line"|"area", title, caption?, sources: [urls], data: { labels: string[], series: [{ name, data: number[] }], unit? } }.
       Image schema: { type: "image", title, caption?, sources: [urls], data: { url, alt?, width?, height? } }.
@@ -785,7 +795,7 @@ export const synthesizeGrandReport = async (
     OUTPUT JSON FIELDS:
     { schemaVersion: 1, title, summary, sections, visualizations, provenance }
 
-    Tone: Academic, rigorous, exhausted.
+    Tone: plain, precise, rigorous.
 
     ${strict ? "Return ONLY a valid JSON object. Do not include markdown, code fences, or extra text." : "Return JSON."}
   `;
