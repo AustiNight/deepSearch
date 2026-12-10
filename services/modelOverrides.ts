@@ -31,7 +31,7 @@ export const getOpenAIModelDefaults = (): Record<ModelRole, string> => {
     gap_hunter: fast,
     exhaustion_scout: fast,
     critique: reasoning,
-    synthesis: fast,
+    synthesis: reasoning,
     validation: reasoning
   };
 };

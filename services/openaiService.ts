@@ -30,6 +30,7 @@ import { recordAiFailure, recordDuplicateSearchReused, recordOpenAIResponse } fr
 import { SearchDedupe } from "./searchDedupe";
 import { buildClassifierPrompt, extractQueryList, type ClassifierTaxonomyEntry } from "./queryUnderstanding";
 import { buildAnswerLayout, type AnswerContext } from "./answerLayout";
+import { ClaimLedger, type Claim, type RawClaim } from "./claimLedger";
 
 const OPENAI_API_URL = "https://api.openai.com/v1/responses";
 import { resolveProxyBaseUrl } from "./proxyBaseUrl";
@@ -581,6 +582,8 @@ type DeepResearchModelOptions = {
   signal?: AbortSignal;
   /** The user's original request, so follow-up searches stay on what was asked. */
   researchQuestion?: string;
+  /** Run-wide claim ledger shared by every agent (claims, page checks, neutral searches). */
+  claimLedger?: ClaimLedger;
 };
 
 export const performDeepResearch = async (
@@ -617,58 +620,76 @@ export const performDeepResearch = async (
     return { text: "", sources: level1.sources, errors: [], failedSearches: 0, totalSearches: 1 };
   }
 
-  // Step 2: Analyze & Generate Drill-Down Queries
-  logCallback("Analyzing L1 data for gaps. Generating verification queries...");
-  const drillDownPrompt = `
-    Source Material: "${level1.text}"
+  // Step 2: pull the key claims out of the L1 results (each with its cited URL and sentence).
+  logCallback("Extracting claims from L1 results and checking each against its cited page...");
+  const claimPrompt = `
+    Source Material (web search results; inline links are the citations):
+    """${level1.text}"""
     ${options?.researchQuestion ? `Research question: "${options.researchQuestion}"` : ''}
 
     You are ${agentName}. Your focus is ${focus}.
-    Analyze the search results above.
-    Identify 3 specific claims, numbers, or sub-topics that are VAGUE, SUSPICIOUS, or KEY to the research
-    question but lack detail.
-
-    Generate 3 specific follow-up web search queries to drill deeper into these specific points.
-    Each query is sent verbatim to a search engine: use specific names, dates and numbers.
-    Return JSON only, with this shape: { "queries": ["query 1", "query 2", "query 3"] }
+    List EVERY factual claim in the source material that bears on the research question or the focus:
+    numbers, dates, names, places, prices, statuses, outcomes, contact details.
+    For each claim give:
+    - entity: what the claim is about (a specific name, e.g. "James Webb Space Telescope")
+    - attribute: the property stated (e.g. "launch date", "total development cost", "phone number")
+    - value: the value exactly as the source states it
+    - sourceUrl: the URL cited for that sentence (copy it exactly from the inline link; "" if none)
+    - sentence: the sentence from the source material that states it
+    - pageDate: the source's publication or update date if the material gives one, else ""
+    Return JSON only, with this shape: { "claims": [ { "entity": string, "attribute": string, "value": string, "sourceUrl": string, "sentence": string, "pageDate": string } ] }
   `;
 
-  let drillQueries: string[] = [];
   const errors: string[] = [];
+  const ledger = options?.claimLedger || new ClaimLedger();
+  let claims: Claim[] = [];
   try {
-    const plan = await jsonRequest(l2Model, drillDownPrompt, { signal: options?.signal });
-    drillQueries = extractQueryList(plan);
-    if (drillQueries.length === 0) {
-      logCallback("Follow-up planner returned no queries; Level 2 drill-down not run for this agent.");
-    }
+    const extracted = await jsonRequest(l2Model, claimPrompt, { signal: options?.signal });
+    const rawClaims: RawClaim[] = Array.isArray(extracted?.claims) ? extracted.claims : [];
+    claims = rawClaims.map((raw) => ledger.add(raw, agentName)).filter((c): c is Claim => Boolean(c));
+    if (claims.length === 0) logCallback("Claim extraction returned no claims; nothing to verify for this agent.");
   } catch (e) {
     if ((e as any)?.name === 'AbortError') throw e;
     const message = toSafeErrorMessage(e);
     errors.push(message);
-    logCallback(`FOLLOW-UP PLANNING FAILED: ${message}. Level 2 drill-down not run for this agent.`);
+    logCallback(`CLAIM EXTRACTION FAILED: ${message}. Claims from this agent are not verified.`);
   }
 
-  // Step 3: Execute Parallel Drill-Downs
-  let level2Results: SearchResult[] = [];
-  if (drillQueries.length > 0) {
-    logCallback(`Level 2 Drill-Down: Executing ${drillQueries.length} verification searches...`);
-    level2Results = await Promise.all(
-      drillQueries.map(q => singleSearch(q, `Verifying claims for ${focus}.${questionLine}`, l2Model, logCallback, { signal: options?.signal }))
-    );
-  }
-  level2Results.forEach((r) => { if (r.error) errors.push(r.error); });
+  // Step 3: check every claim on its cited page; one neutral search per entity+attribute (run-wide)
+  // only for claims the page could not confirm.
+  await Promise.all(claims.map((claim) => ledger.verify(claim)));
+  const confirmedCount = claims.filter((c) => c.status === 'confirmed').length;
+  const toSearch = claims.filter((c) => c.status !== 'confirmed' && !ledger.settledByReference(c));
+  logCallback(`Claim check: ${confirmedCount} of ${claims.length} claims confirmed on the cited page; ${toSearch.length} need a neutral search.`);
+  const neutral: Array<{ claim: Claim; query: string; reused: boolean; result: SearchResult }> = [];
+  const seenKeys = new Set<string>();
+  await Promise.all(toSearch.map(async (claim) => {
+    const key = `${claim.entity}|${claim.attribute}`.toLowerCase();
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    const query = ledger.neutralQuery(claim);
+    const shared = ledger.shareNeutralSearch(claim, (q) => singleSearch(q, `Find ${claim.attribute} of ${claim.entity}, with its source and date.${questionLine}`, l2Model, logCallback, { signal: options?.signal }));
+    if (shared.reused) logCallback(`REUSED: neutral check "${query}" already run by another agent this run.`);
+    const result = await shared.promise as SearchResult;
+    neutral.push({ claim, query, reused: shared.reused, result });
+  }));
+  neutral.forEach((n) => { if (n.result.error && !n.reused) errors.push(n.result.error); });
+  const ran = neutral.filter((n) => !n.reused);
 
-  // Step 4: Synthesize Findings
-  const allSources = [...level1.sources, ...level2Results.flatMap(r => r.sources)];
-  // Remove duplicate URLs
+  // Step 4: combine
+  const allSources = [...level1.sources, ...neutral.flatMap(n => n.result.sources)];
   const uniqueSources = Array.from(new Map(allSources.map((item: any) => [item.uri, item])).values());
 
+  const claimLines = claims.map((c) => `- [${c.status.toUpperCase()}] ${c.entity} | ${c.attribute} | ${c.value} | ${c.sourceUrl || 'no URL'}${c.evidence ? ` | page says: "${c.evidence}"` : ''}${c.checkNote ? ` | ${c.checkNote}` : ''}`);
   const combinedText = `
     LEVEL 1 FINDINGS (Broad):
     ${level1.text}
 
-    LEVEL 2 FINDINGS (Deep Dive / Verification):
-    ${level2Results.map((r, i) => `Query: ${drillQueries[i]}\nResult: ${r.error ? `[search failed: ${r.error}]` : r.text}`).join("\n---\n")}
+    CLAIM CHECK (each claim read against its cited page):
+    ${claimLines.join("\n    ") || 'no claims extracted'}
+
+    NEUTRAL CHECKS (claims the cited page did not confirm; searched by entity + attribute only):
+    ${neutral.map((n) => `Query: ${n.query}${n.reused ? ' (shared with another agent)' : ''}\nResult: ${n.result.error ? `[search failed: ${n.result.error}]` : n.result.text}`).join("\n---\n") || 'none needed'}
   `;
 
   logCallback(`Research Complete. Indexed ${uniqueSources.length} unique sources.`);
@@ -677,8 +698,9 @@ export const performDeepResearch = async (
     text: combinedText,
     sources: uniqueSources,
     errors,
-    failedSearches: level2Results.filter(r => r.error).length,
-    totalSearches: 1 + level2Results.length
+    claims,
+    failedSearches: ran.filter(n => n.result.error).length,
+    totalSearches: 1 + ran.length
   };
 };
 
@@ -785,6 +807,7 @@ export const synthesizeGrandReport = async (
     4. **ANSWER THE QUESTION ASKED**, in the layout below for its question type. Compare options only when the question compares options.
     5. **SOURCE PRIORITY**: Prefer higher-authority sources (government/official > quasi-official > aggregator > social) and the most recent evidence. When sources conflict, prioritize authority first, then recency, and SHOW the conflict (both sources) instead of hiding it. Favor sources with authority score >= ${Math.max(0, Math.min(100, authorityFloor))}.
     6. **OPEN DATA**: records from official open-data APIs are primary sources; cite their dataset URL and give record counts exactly as stated ("N of N records").
+    7. **CLAIM LEDGER**: the input starts with a claim ledger. A claim marked CONFIRMED was found on its cited page; state it with that citation. Claims under DISPUTED or NOT CONFIRMED go in the "Disputed or Not Confirmed" section with every source named, unless a confirmed claim settles them. Never present an unconfirmed value as settled fact.
 
     ${buildAnswerLayout({ ...(answerContext || {}), addressLike: isAddressLike(topic) })}
     - **Visualizations (optional)**: If a chart or image would clarify the data, include a \`visualizations\` array.
@@ -827,4 +850,15 @@ export const synthesizeGrandReport = async (
     __rawText: retry.raw || initial.raw,
     __parseError: retry.parsed.error?.message || initial.parsed.error?.message || "JSON parse failed"
   };
+};
+
+// --- OPEN DATA FIRST: choose free official sources before any web search ---
+export const planOpenDataSources = async (
+  prompt: string,
+  modelOverrides?: ModelOverrides,
+  options?: RequestOptions
+) => {
+  ensureOpenAIReady();
+  const model = resolveRoleModel('overseer_planning', modelOverrides);
+  return jsonRequest(model, prompt, options);
 };

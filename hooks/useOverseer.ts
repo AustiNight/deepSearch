@@ -1,7 +1,7 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { RunError, Agent, AgentStatus, AgentType, LogEntry, FinalReport, Finding, Skill, LLMProvider, ExhaustionMetrics, ModelOverrides, ModelRole, NormalizedSource, PrimaryRecordCoverage, Jurisdiction, SourceTaxonomy, RunConfig, RunMetrics, EvidenceRecoveryMetrics, ConfidenceQualityMetrics, ParcelResolutionMetrics, ReportSection, EvidenceGateDecision, DataGap, OpenDatasetMetadata, PriorityWeights, OperatorTuning, OperatorSnapshot, OperatorPhaseCard, OperatorExplainabilityEvent, SourceLearningStats } from '../types';
-import { initializeGemini, generateSectorAnalysis as generateSectorAnalysisGemini, performDeepResearch as performDeepResearchGemini, critiqueAndFindGaps as critiqueAndFindGapsGemini, synthesizeGrandReport as synthesizeGrandReportGemini, extractResearchMethods as extractResearchMethodsGemini, validateReport as validateReportGemini, proposeTaxonomyGrowth as proposeTaxonomyGrowthGemini, classifyResearchVertical as classifyResearchVerticalGemini } from '../services/geminiService';
-import { initializeOpenAI, generateSectorAnalysis as generateSectorAnalysisOpenAI, performDeepResearch as performDeepResearchOpenAI, critiqueAndFindGaps as critiqueAndFindGapsOpenAI, synthesizeGrandReport as synthesizeGrandReportOpenAI, extractResearchMethods as extractResearchMethodsOpenAI, validateReport as validateReportOpenAI, proposeTaxonomyGrowth as proposeTaxonomyGrowthOpenAI, classifyResearchVertical as classifyResearchVerticalOpenAI } from '../services/openaiService';
+import { initializeGemini, generateSectorAnalysis as generateSectorAnalysisGemini, performDeepResearch as performDeepResearchGemini, critiqueAndFindGaps as critiqueAndFindGapsGemini, synthesizeGrandReport as synthesizeGrandReportGemini, extractResearchMethods as extractResearchMethodsGemini, validateReport as validateReportGemini, proposeTaxonomyGrowth as proposeTaxonomyGrowthGemini, classifyResearchVertical as classifyResearchVerticalGemini, planOpenDataSources as planOpenDataSourcesGemini } from '../services/geminiService';
+import { initializeOpenAI, generateSectorAnalysis as generateSectorAnalysisOpenAI, performDeepResearch as performDeepResearchOpenAI, critiqueAndFindGaps as critiqueAndFindGapsOpenAI, synthesizeGrandReport as synthesizeGrandReportOpenAI, extractResearchMethods as extractResearchMethodsOpenAI, validateReport as validateReportOpenAI, proposeTaxonomyGrowth as proposeTaxonomyGrowthOpenAI, classifyResearchVertical as classifyResearchVerticalOpenAI, planOpenDataSources as planOpenDataSourcesOpenAI } from '../services/openaiService';
 import { buildReportFromRawText, coerceReportData, looksLikeJsonText } from '../services/reportFormatter';
 import { buildEvidenceGateReasons, classifySourceType, evaluateEvidence, scoreAuthority } from '../services/evidenceGating';
 import { applySectionConfidences, buildCitationRegistry, buildPropertyDossier } from '../services/propertyDossier';
@@ -46,6 +46,8 @@ import { resolveParcelFromOpenDataPortal } from '../services/openDataParcelResol
 import { runOpenDataParcelResolutionPhase } from '../services/openDataPhase3C';
 import { resolveCityOpenDataProfile } from '../services/cityOpenDataProfiles';
 import { normalizeCritiqueGaps } from '../services/critiqueGaps';
+import { ClaimLedger } from '../services/claimLedger';
+import { buildOpenDataRouterPrompt, runAddressContextSources, runOpenDataCalls, type OpenDataPlanCall, type SourceResult } from '../services/openDataSources';
 import type { OpenDataAttachment } from '../services/dallasEvidencePack';
 import { normalizeSourcesFromText } from '../services/sourceNormalization';
 import {
@@ -2337,6 +2339,8 @@ export const useOverseer = () => {
       claims?: any[];
     };
     const agentOutcomes = { ran: 0, failed: 0 };
+    // One claim ledger per run: claims, cited-page checks and neutral searches shared by all agents.
+    const claimLedger = new ClaimLedger();
     const runSourceUris = new Set<string>();
     const runSourceDomains = new Set<string>();
 
@@ -2415,7 +2419,7 @@ export const useOverseer = () => {
         focus,
         query,
         logFn,
-        { researchQuestion: topic, ...options }
+        { researchQuestion: topic, claimLedger, ...options }
       )) as DeepResearchResult;
       agentOutcomes.ran += 1;
       (result?.sources || []).forEach((src: any) => {
@@ -2643,6 +2647,7 @@ export const useOverseer = () => {
       const validateReport = provider === 'openai' ? validateReportOpenAI : validateReportGemini;
       const proposeTaxonomyGrowth = provider === 'openai' ? proposeTaxonomyGrowthOpenAI : proposeTaxonomyGrowthGemini;
       const classifyResearchVertical = provider === 'openai' ? classifyResearchVerticalOpenAI : classifyResearchVerticalGemini;
+      const planOpenDataSources = provider === 'openai' ? planOpenDataSourcesOpenAI : planOpenDataSourcesGemini;
 
       const validVerticalIds = new Set(taxonomy.verticals.map(v => v.id));
       const hintVerticals = inferVerticalHints(topic);
@@ -3039,6 +3044,158 @@ export const useOverseer = () => {
 
       // Open-data findings that already answer part of the question (filled by the open-data router).
       let openDataContextText = '';
+
+      // --- OPEN DATA FIRST (address): city open-data profile runs before any web search ---
+      const cityProfile = addressLike && !enforceUsOnlyPolicy
+        ? resolveCityOpenDataProfile(jurisdiction)
+        : undefined;
+      if (cityProfile) {
+        const phaseLabel = cityProfile.phaseLabel || `PHASE 3D: CITY PROFILE (${cityProfile.id.toUpperCase()})`;
+        const guard = canUseExternalCall(phaseLabel, topic);
+        if (!guard.allowed) {
+          logOperator(
+            phaseLabel,
+            'performance guardrail',
+            `skip ${cityProfile.label} city profile`,
+            guard.detail,
+            'warning'
+          );
+        } else {
+          logOperator(
+            phaseLabel,
+            `run ${cityProfile.label} city evidence profile`,
+            `query city-specific open data sources for ${cityProfile.label}`,
+            undefined,
+            'action'
+          );
+          const profileResult = await runSafely(cityProfile.run({
+            address: topic,
+            jurisdiction,
+            log: (message) => logOperator(phaseLabel, 'open data', message, undefined, /INCOMPLETE|UNAVAILABLE|SCHEMA|failed|error/i.test(message) ? 'warning' : 'info')
+          }));
+          if (profileResult && Array.isArray((profileResult as any).attachments)) {
+            openDataAttachments.push(...(profileResult as any).attachments);
+          }
+          if (profileResult && typeof profileResult === 'object') {
+            cityProfileDataGaps = Array.isArray((profileResult as any).dataGaps) ? (profileResult as any).dataGaps : [];
+            const profileSources = Array.isArray((profileResult as any).sources) ? (profileResult as any).sources : [];
+            const findingsText = typeof (profileResult as any).findingsText === 'string' ? (profileResult as any).findingsText : '';
+            if (findingsText && profileSources.length > 0) {
+              const profileFinding: Finding = {
+                source: `${cityProfile.label} Open Data Profile`,
+                content: findingsText,
+                confidence: 0.9,
+                url: profileSources.map((s: any) => s.uri).filter(Boolean).join(', ')
+              };
+              pushFinding({ ...profileFinding, rawSources: profileSources } as any);
+              openDataContextText += `\n${cityProfile.label} open data (already fetched; do not search the web for these facts):\n${findingsText}`;
+              const attemptSummary = Array.isArray((profileResult as any).queryAttempts)
+                ? (profileResult as any).queryAttempts
+                  .map((entry: any) => `${entry.datasetTitle || entry.datasetId || 'unknown'} ${entry.queryType || 'query'}: ${entry.matched ?? 0}${entry.expected !== undefined ? ` of ${entry.expected}` : ''} rows${entry.error ? ` (${entry.error})` : ''}`)
+                  .join(' | ')
+                : undefined;
+              logOperator(
+                phaseLabel,
+                `${cityProfile.label} profile complete`,
+                `sources ${profileSources.length}`,
+                attemptSummary,
+                'success'
+              );
+            } else {
+              const attemptSummary = Array.isArray((profileResult as any).queryAttempts)
+                ? (profileResult as any).queryAttempts
+                  .map((entry: any) => `${entry.datasetTitle || entry.datasetId || 'unknown'} ${entry.queryType || 'query'}: ${entry.matched ?? 0}${entry.expected !== undefined ? ` of ${entry.expected}` : ''} rows${entry.error ? ` (${entry.error})` : ''}`)
+                  .join(' | ')
+                : undefined;
+              logOperator(
+                phaseLabel,
+                'no open data findings',
+                `${cityProfile.label} profile returned no usable records`,
+                attemptSummary,
+                'warning'
+              );
+            }
+          }
+        }
+      }
+
+
+      // --- OPEN DATA FIRST (every question type): free official sources chosen by a router call ---
+      {
+        const phaseLabel = 'PHASE 0.4: OPEN DATA FIRST';
+        const odLog = (message: string, level: 'info' | 'warning' | 'error' = 'info') =>
+          logOperator(phaseLabel, 'open data', message, undefined, level === 'error' ? 'error' : level === 'warning' ? 'warning' : 'info');
+        const sourceCtx = { questionType: understanding.questionType, log: odLog };
+        const odResults: SourceResult[] = [];
+        if (addressLike && !enforceUsOnlyPolicy) {
+          odResults.push(...await runSafely(runAddressContextSources(topic, sourceCtx)));
+        }
+        let plannedCalls: OpenDataPlanCall[] = [];
+        try {
+          const plan = await runSafely(planOpenDataSources(
+            buildOpenDataRouterPrompt({
+              topic,
+              questionType: understanding.questionType,
+              subject: searchSubject,
+              entities: understanding.entities as Record<string, string>,
+              currentDate: new Date().toDateString()
+            }),
+            modelOverrides,
+            requestOptions
+          ));
+          plannedCalls = Array.isArray((plan as any)?.calls) ? (plan as any).calls.filter((c: any) => c && typeof c.source === 'string') : [];
+        } catch (e: any) {
+          if (e?.name === 'AbortError') throw e;
+          odLog(`OPEN DATA ROUTER FAILED: ${e?.message || e}. No free data sources were chosen; web search only.`, 'error');
+        }
+        // Owner decision 2026-12-10: Google Places is used for every local-business question.
+        if (understanding.questionType === 'local_business' && !plannedCalls.some((c) => c.source === 'google_places')) {
+          plannedCalls.push({ source: 'google_places', params: { query: understanding.searchQueries[0] || topic }, why: 'local-business question (owner rule)' });
+        }
+        logOperator(
+          phaseLabel,
+          plannedCalls.length > 0 ? `query ${plannedCalls.length} free data source call(s)` : 'no free data source fits this question',
+          plannedCalls.map((c) => `${c.source} ${JSON.stringify(c.params)}`).join(' | ') || 'web search only',
+          plannedCalls.map((c) => c.why).filter(Boolean).join(' | ') || undefined,
+          'action'
+        );
+        if (plannedCalls.length > 0) {
+          odResults.push(...await runSafely(runOpenDataCalls(plannedCalls, sourceCtx)));
+        }
+        for (const r of odResults) {
+          openDataAttachments.push(...r.attachments);
+          if (r.sourceId === 'google_places') {
+            const rows = r.attachments.flatMap((a) => a.rows) as Array<Record<string, any>>;
+            claimLedger.addReferenceRecords(rows.map((row) => ({
+              name: String(row.name || ''),
+              url: String(row.googleMapsUri || ''),
+              label: 'Google Maps',
+              fields: {
+                phone: String(row.phone || ''),
+                hours: String(row.hours || ''),
+                address: String(row.address || ''),
+                website: String(row.website || ''),
+                rating: row.rating !== undefined ? `${row.rating} (${row.ratingCount ?? 0} reviews)` : '',
+                status: String(row.status || '')
+              }
+            })));
+          }
+          if (r.findingsText) {
+            pushFinding({
+              source: `Open data: ${r.label}`,
+              content: r.findingsText,
+              confidence: r.error ? 0 : 0.95,
+              url: r.sources.map((x) => x.uri).join(', '),
+              rawSources: r.sources
+            } as any);
+            openDataContextText += `\n${r.label}${r.error ? ' (NOT AVAILABLE)' : ' (already fetched; do not search the web for these facts)'}:\n${r.findingsText}`;
+          }
+        }
+        const failed = odResults.filter((r) => r.error);
+        if (failed.length > 0) {
+          logOperator(phaseLabel, `${failed.length} source(s) not available`, 'listed in the report', failed.map((r) => `${r.label}: ${r.error}`).join(' | '), 'warning');
+        }
+      }
 
       // --- PHASE 0.5: SEARCH IDEAS (formerly method discovery) ---
       // Fixed templates are never sent to the search engine as-is. Template queries, "how to research"
@@ -3579,79 +3736,6 @@ export const useOverseer = () => {
         }
       }
 
-      // --- PHASE 3D: CITY OPEN DATA PROFILE (ADDRESS-LIKE) ---
-      const cityProfile = addressLike && !enforceUsOnlyPolicy
-        ? resolveCityOpenDataProfile(jurisdiction)
-        : undefined;
-      if (cityProfile) {
-        const phaseLabel = cityProfile.phaseLabel || `PHASE 3D: CITY PROFILE (${cityProfile.id.toUpperCase()})`;
-        const guard = canUseExternalCall(phaseLabel, topic);
-        if (!guard.allowed) {
-          logOperator(
-            phaseLabel,
-            'performance guardrail',
-            `skip ${cityProfile.label} city profile`,
-            guard.detail,
-            'warning'
-          );
-        } else {
-          logOperator(
-            phaseLabel,
-            `run ${cityProfile.label} city evidence profile`,
-            `query city-specific open data sources for ${cityProfile.label}`,
-            undefined,
-            'action'
-          );
-          const profileResult = await runSafely(cityProfile.run({
-            address: topic,
-            jurisdiction,
-            log: (message) => logOperator(phaseLabel, 'open data', message, undefined, /INCOMPLETE|UNAVAILABLE|SCHEMA|failed|error/i.test(message) ? 'warning' : 'info')
-          }));
-          if (profileResult && Array.isArray((profileResult as any).attachments)) {
-            openDataAttachments.push(...(profileResult as any).attachments);
-          }
-          if (profileResult && typeof profileResult === 'object') {
-            cityProfileDataGaps = Array.isArray((profileResult as any).dataGaps) ? (profileResult as any).dataGaps : [];
-            const profileSources = Array.isArray((profileResult as any).sources) ? (profileResult as any).sources : [];
-            const findingsText = typeof (profileResult as any).findingsText === 'string' ? (profileResult as any).findingsText : '';
-            if (findingsText && profileSources.length > 0) {
-              const profileFinding: Finding = {
-                source: `${cityProfile.label} Open Data Profile`,
-                content: findingsText,
-                confidence: 0.9,
-                url: profileSources.map((s: any) => s.uri).filter(Boolean).join(', ')
-              };
-              pushFinding({ ...profileFinding, rawSources: profileSources } as any);
-              const attemptSummary = Array.isArray((profileResult as any).queryAttempts)
-                ? (profileResult as any).queryAttempts
-                  .map((entry: any) => `${entry.datasetTitle || entry.datasetId || 'unknown'} ${entry.queryType || 'query'}: ${entry.matched ?? 0}${entry.expected !== undefined ? ` of ${entry.expected}` : ''} rows${entry.error ? ` (${entry.error})` : ''}`)
-                  .join(' | ')
-                : undefined;
-              logOperator(
-                phaseLabel,
-                `${cityProfile.label} profile complete`,
-                `sources ${profileSources.length}`,
-                attemptSummary,
-                'success'
-              );
-            } else {
-              const attemptSummary = Array.isArray((profileResult as any).queryAttempts)
-                ? (profileResult as any).queryAttempts
-                  .map((entry: any) => `${entry.datasetTitle || entry.datasetId || 'unknown'} ${entry.queryType || 'query'}: ${entry.matched ?? 0}${entry.expected !== undefined ? ` of ${entry.expected}` : ''} rows${entry.error ? ` (${entry.error})` : ''}`)
-                  .join(' | ')
-                : undefined;
-              logOperator(
-                phaseLabel,
-                'no open data findings',
-                `${cityProfile.label} profile returned no usable records`,
-                attemptSummary,
-                'warning'
-              );
-            }
-          }
-        }
-      }
-
       // --- PHASE 3C: EVIDENCE RECOVERY (ADDRESS-LIKE) ---
       let evidenceRecoveryMetrics: EvidenceRecoveryMetrics | undefined;
       if (addressLike && !enforceUsOnlyPolicy) {
@@ -4111,9 +4195,20 @@ export const useOverseer = () => {
         );
       }
       failureContext = 'PHASE 4 synthesis request';
+      const ledgerSummary = claimLedger.summaryForReport();
+      logOperator(
+        'PHASE 4: CLAIM LEDGER',
+        'claims checked against their cited pages',
+        `${claimLedger.all().length} claims: ${claimLedger.stats.confirmed} confirmed on the page, ${claimLedger.stats.unconfirmed} not confirmed, ${claimLedger.disputed().length} disputed groups`,
+        `pages read ${claimLedger.stats.pagesFetched}, unreadable ${claimLedger.stats.pagesFailed}; neutral searches ${claimLedger.stats.neutralSearches} (shared ${claimLedger.stats.neutralSearchesReused} times)`,
+        claimLedger.disputed().length > 0 ? 'warning' : 'info'
+      );
+      const synthesisFindings = ledgerSummary
+        ? [{ source: 'Claim Ledger (run-wide claim check)', content: ledgerSummary, confidence: 1 }, ...findingsRef.current]
+        : findingsRef.current;
       const finalReportData = await runSafely(synthesizeGrandReport(
         topic,
-        findingsRef.current,
+        synthesisFindings,
         preferredSources,
         operatorTuningRef.current.authorityFloor,
         modelOverrides,
