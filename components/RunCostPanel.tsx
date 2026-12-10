@@ -42,6 +42,12 @@ export const RunCostPanel: React.FC<Props> = ({ snapshot, compact }) => {
         <div>Tokens out: {formatTokens(usage.outputTokens)}</div>
         <div>Tokens {formatUsd(usage.tokenCostUsd)}</div>
         <div>Repeats reused: {usage.duplicateSearchesReused}</div>
+        {(usage.placesTextSearchCalls || 0) + (usage.placesDetailsCalls || 0) > 0 && (
+          <>
+            <div data-testid="run-cost-places">Google Places: {usage.placesTextSearchCalls || 0} search{(usage.placesDetailsCalls || 0) > 0 ? ` + ${usage.placesDetailsCalls} details` : ""}</div>
+            <div title="List price: Text Search Enterprise $35/1,000, Place Details Enterprise $20/1,000, after 1,000 free each per month">Places {formatUsd(usage.placesCostUsd || 0)} (list)</div>
+          </>
+        )}
       </div>
       {!compact && usage.byModel.length > 0 && (
         <div className="mt-1 border-t border-gray-800 pt-1 space-y-0.5">

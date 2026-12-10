@@ -15,6 +15,12 @@ export interface Env {
   ALLOWED_ORIGINS?: string;
   SETTINGS_KV: KVNamespace;
   OPEN_DATA_USER_AGENT?: string;
+  /** Google Cloud API key restricted to Places API (New). Local-business questions only. */
+  GOOGLE_PLACES_API_KEY?: string;
+  /** api.census.gov key (ACS). Added to census requests that pass through the open-data proxy. */
+  CENSUS_API_KEY?: string;
+  /** api.stlouisfed.org key (FRED). Added to FRED requests that pass through the open-data proxy. */
+  FRED_API_KEY?: string;
 }
 
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) => {
@@ -237,10 +243,11 @@ const isPrivateHostname = (hostname: string) => {
   return false;
 };
 
-type OutboundContext = "open-data" | "openai" | "gemini";
+type OutboundContext = "open-data" | "openai" | "gemini" | "places";
 
 const OUTBOUND_ALLOWED_HOSTS: Record<Exclude<OutboundContext, "open-data">, Set<string>> = {
   openai: new Set(["api.openai.com"]),
+  places: new Set(["places.googleapis.com"]),
   gemini: new Set(["generativelanguage.googleapis.com"]),
 };
 
@@ -290,6 +297,21 @@ const createScopedFetch = (context: OutboundContext) => {
 // Identifying User-Agent for open-data APIs (Nominatim, SEC EDGAR, Wikidata and others require one).
 // SEC asks for a contact address in it; set OPEN_DATA_USER_AGENT on the Worker to add one.
 const DEFAULT_OPEN_DATA_USER_AGENT = "DeepSearch/1.0 (+https://deepsearches.app; research app open-data proxy)";
+
+const PLACES_TEXT_SEARCH_FIELD_MASK = [
+  "places.id",
+  "places.displayName",
+  "places.formattedAddress",
+  "places.nationalPhoneNumber",
+  "places.regularOpeningHours.weekdayDescriptions",
+  "places.rating",
+  "places.userRatingCount",
+  "places.websiteUri",
+  "places.businessStatus",
+  "places.googleMapsUri",
+  "places.primaryTypeDisplayName",
+  "nextPageToken"
+].join(",");
 
 const sanitizeProxyHeaders = (raw: unknown, userAgent?: string) => {
   if (!raw || typeof raw !== "object") return {};
@@ -633,6 +655,50 @@ export default {
       return json({ chunks }, 200, corsHeaders);
     }
 
+    if (url.pathname === "/api/places/status") {
+      return json({ configured: Boolean(env.GOOGLE_PLACES_API_KEY), census: Boolean(env.CENSUS_API_KEY), fred: Boolean(env.FRED_API_KEY) }, 200, corsHeaders);
+    }
+
+    if (url.pathname === "/api/places/search") {
+      if (request.method !== "POST") {
+        return json({ error: "Method not allowed" }, 405, corsHeaders);
+      }
+      if (!env.GOOGLE_PLACES_API_KEY) {
+        return json({ error: "Google Places: no API key configured (GOOGLE_PLACES_API_KEY on the Worker).", code: "places_no_key" }, 503, corsHeaders);
+      }
+      const { data, error } = await readJsonBody(request, MAX_OPEN_DATA_PROXY_BODY_BYTES);
+      if (error) {
+        return json({ error }, 400, corsHeaders);
+      }
+      const textQuery = typeof data?.textQuery === "string" ? data.textQuery.trim() : "";
+      if (!textQuery) {
+        return json({ error: "textQuery required." }, 400, corsHeaders);
+      }
+      const body: Record<string, unknown> = { textQuery };
+      if (typeof data?.pageToken === "string" && data.pageToken) body.pageToken = data.pageToken;
+      let upstream: Response;
+      try {
+        upstream = await outboundFetch("https://places.googleapis.com/v1/places:searchText", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": env.GOOGLE_PLACES_API_KEY,
+            // Text Search Enterprise SKU (phone, hours, rating and website are Enterprise fields).
+            // No location field: Places data must not be drawn on a non-Google map.
+            "X-Goog-FieldMask": PLACES_TEXT_SEARCH_FIELD_MASK
+          },
+          body: JSON.stringify(body)
+        }, "places");
+      } catch (_) {
+        return json({ error: "Google Places request failed." }, 502, corsHeaders);
+      }
+      const text = await upstream.text();
+      return new Response(text, {
+        status: upstream.status,
+        headers: { ...Object.fromEntries(new Headers(corsHeaders)), "Content-Type": "application/json" }
+      });
+    }
+
     if (url.pathname === "/api/open-data/fetch") {
       if (request.method !== "POST") {
         return json({ error: "Method not allowed" }, 405, corsHeaders);
@@ -659,6 +725,16 @@ export default {
       }
 
       const headers = sanitizeProxyHeaders(data?.headers, env.OPEN_DATA_USER_AGENT);
+      // Server-side keys for keyed open-data APIs; the browser never sees them.
+      if (targetUrl.hostname === "api.census.gov" && env.CENSUS_API_KEY && !targetUrl.searchParams.has("key")) {
+        targetUrl.searchParams.set("key", env.CENSUS_API_KEY);
+      }
+      if (targetUrl.hostname === "api.stlouisfed.org") {
+        if (!env.FRED_API_KEY) {
+          return json({ error: "FRED: no API key configured on the Worker (FRED_API_KEY).", code: "fred_no_key" }, 503, corsHeaders);
+        }
+        targetUrl.searchParams.set("api_key", env.FRED_API_KEY);
+      }
       let upstream: Response;
       try {
         upstream = await outboundFetch(targetUrl.toString(), { method: "GET", headers }, "open-data");

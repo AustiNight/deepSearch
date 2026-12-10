@@ -188,7 +188,7 @@ export const parseDallasDate = (value: unknown): number | null => {
   return Number.isFinite(t) ? t : null;
 };
 
-type DallasDatasetKind = "police" | "service311" | "permits" | "certificates_of_occupancy" | "parcel";
+type DallasDatasetKind = "police" | "service311" | "permits" | "certificates_of_occupancy" | "parcel" | "zoning";
 
 type DallasDatasetSpec = {
   kind: DallasDatasetKind;
@@ -202,7 +202,7 @@ type DallasDatasetSpec = {
   typeField?: string;
   /** Police / 311 rows carry personal data: redact names, block-level addresses. */
   personal: boolean;
-  match: "address_text" | "parcel";
+  match: "address_text" | "parcel" | "point";
 };
 
 /** Current Dallas Open Data datasets (IDs and columns checked 2026-12-10). */
@@ -215,6 +215,15 @@ export const DALLAS_DATASETS: DallasDatasetSpec[] = [
     fields: ["acct", "gis_acct", "appraisalyear", "st_num", "st_dir", "st_name", "unitid", "prop_cl", "bldg_cl", "sptbcode", "legal_1", "legal_2", "legal_3", "legal_4", "legal_5", "taxpaname1", "taxpaname2", "busname", "propnam", "area_feet", "city", "school", "totexempt", "mutiacct"],
     personal: false,
     match: "parcel"
+  },
+  {
+    kind: "zoning",
+    datasetId: "f3t3-a5rd",
+    label: "Base Zoning",
+    recordType: "zoning_land_use",
+    fields: ["zone_dist", "long_zone_dist", "pd_num", "cd_num", "ord_num", "case_number", "common_name", "council_date", "effectivedate", "notes"],
+    personal: false,
+    match: "point"
   },
   {
     kind: "permits",
@@ -270,7 +279,7 @@ export type DallasQueryAttempt = {
   datasetKind: DallasDatasetKind;
   datasetId?: string;
   datasetTitle?: string;
-  queryType: "discovery" | "address" | "street" | "parcel_point" | "parcel_address" | "metadata";
+  queryType: "discovery" | "address" | "street" | "parcel_point" | "parcel_address" | "metadata" | "point";
   query: string;
   matched: number;
   expected?: number;
@@ -286,6 +295,8 @@ export type OpenDataAttachment = {
   expected?: number;
   fetched: number;
   datasetUpdatedAt?: string;
+  /** Required credit line shown next to the data (e.g. Google Maps, OpenStreetMap). */
+  attribution?: string;
   rows: Array<Record<string, unknown>>;
 };
 
@@ -412,6 +423,18 @@ const queryParcelDataset = async (
   return null;
 };
 
+const queryPointDataset = async (
+  spec: DallasDatasetSpec,
+  point: { lat: number; lon: number } | undefined,
+  attempts: DallasQueryAttempt[]
+) => {
+  if (!point) return null;
+  const where = `intersects(the_geom, 'POINT (${point.lon} ${point.lat})')`;
+  const result = await socrataFetchAll<Record<string, unknown>>({ portalUrl: DALLAS_PORTAL_URL, datasetId: spec.datasetId, where, select: spec.fields.join(","), headers: buildSocrataHeaders() });
+  attempts.push({ datasetKind: spec.kind, datasetId: spec.datasetId, datasetTitle: spec.label, queryType: "point", query: where, matched: result.fetched, expected: result.expected, complete: result.complete, error: result.errors.join("; ") || undefined });
+  return { result, queryNote: `area containing the geocoded point (${where})` };
+};
+
 const queryAddressDataset = async (
   spec: DallasDatasetSpec,
   variants: string[],
@@ -478,9 +501,12 @@ export const runDallasEvidencePack = async (input: {
 
     const outcome = liveSpec.match === "parcel"
       ? await queryParcelDataset(liveSpec, input.address, geocodePoint, queryAttempts)
-      : await queryAddressDataset(liveSpec, addressVariants, queryAttempts);
+      : liveSpec.match === "point"
+        ? await queryPointDataset(liveSpec, geocodePoint, queryAttempts)
+        : await queryAddressDataset(liveSpec, addressVariants, queryAttempts);
     if (!outcome) {
-      dataGaps.push(buildDataGap(`${spec.label}: the address has no house number to match on.`, "No numbered address variant.", "missing", spec.recordType, buildDatasetSourcePointer(spec.datasetId)));
+      const why = liveSpec.match === "point" ? "the address could not be geocoded to a point" : "the address has no house number to match on";
+      dataGaps.push(buildDataGap(`${spec.label}: ${why}.`, why, "missing", spec.recordType, buildDatasetSourcePointer(spec.datasetId)));
       continue;
     }
     const { result, queryNote } = outcome;

@@ -914,3 +914,17 @@ export const synthesizeGrandReport = async (
     __parseError: retryParsed.error?.message || initialParsed.error?.message || "JSON parse failed"
   };
 };
+
+// --- OPEN DATA FIRST: choose free official sources before any web search ---
+export const planOpenDataSources = async (
+  prompt: string,
+  _modelOverrides?: ModelOverrides,
+  options?: RequestOptions
+) => {
+  const response = await callGemini({
+    model: GEMINI_MODEL_FAST,
+    contents: prompt,
+    config: { responseMimeType: "application/json" }
+  }, options);
+  return parseJsonFromText(response.text || "{}");
+};

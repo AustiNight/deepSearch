@@ -29,6 +29,14 @@ export const OPENAI_PRICES_PER_1M: Record<string, ModelPrice> = {
 
 export const OPENAI_WEB_SEARCH_PER_CALL = 10.0 / 1000;
 
+// Google Places API (New), list prices from https://developers.google.com/maps/billing-and-pricing/pricing
+// (checked 2026-12-10): Text Search Enterprise $35 per 1,000 requests after 1,000 free a month;
+// Place Details Enterprise $20 per 1,000 after 1,000 free a month. The panel shows list price
+// (it cannot see how much of the monthly free allowance is left).
+export const PLACES_PRICING_SOURCE_URL = 'https://developers.google.com/maps/billing-and-pricing/pricing';
+export const PLACES_TEXT_SEARCH_ENTERPRISE_PER_CALL = 35.0 / 1000;
+export const PLACES_DETAILS_ENTERPRISE_PER_CALL = 20.0 / 1000;
+
 export type UsageModelTotals = {
   provider: 'openai' | 'google';
   model: string;
@@ -63,6 +71,9 @@ export type UsageSnapshot = {
   costUsd: number;
   tokenCostUsd: number;
   webSearchCostUsd: number;
+  placesTextSearchCalls: number;
+  placesDetailsCalls: number;
+  placesCostUsd: number;
   unpricedModels: string[];
   byModel: UsageModelTotals[];
   failures: UsageFailure[];
@@ -90,6 +101,8 @@ let byModel = new Map<string, UsageModelTotals>();
 let failures: UsageFailure[] = [];
 let failedCalls = 0;
 let duplicateSearchesReused = 0;
+let placesTextSearchCalls = 0;
+let placesDetailsCalls = 0;
 const listeners = new Set<Listener>();
 let notifyScheduled = false;
 
@@ -105,6 +118,15 @@ const emptyTotals = (provider: 'openai' | 'google', model: string): UsageModelTo
   priced: provider === 'openai' ? Boolean(matchOpenAIPrice(model)) : false,
   costUsd: 0
 });
+
+const placesCost = () => placesTextSearchCalls * PLACES_TEXT_SEARCH_ENTERPRISE_PER_CALL + placesDetailsCalls * PLACES_DETAILS_ENTERPRISE_PER_CALL;
+
+/** Count one billed Google Places request. */
+export const recordPlacesCall = (sku: 'text_search' | 'details') => {
+  if (sku === 'text_search') placesTextSearchCalls += 1;
+  else placesDetailsCalls += 1;
+  notify();
+};
 
 export const getUsageSnapshot = (): UsageSnapshot => {
   const models = Array.from(byModel.values()).map((m) => ({ ...m }));
@@ -132,9 +154,12 @@ export const getUsageSnapshot = (): UsageSnapshot => {
     reasoningTokens: sum('reasoningTokens'),
     webSearchCalls: sum('webSearchCalls'),
     duplicateSearchesReused,
-    costUsd: tokenCostUsd + webSearchCostUsd,
+    costUsd: tokenCostUsd + webSearchCostUsd + placesCost(),
     tokenCostUsd,
     webSearchCostUsd,
+    placesTextSearchCalls,
+    placesDetailsCalls,
+    placesCostUsd: placesCost(),
     unpricedModels: models.filter((m) => !m.priced).map((m) => `${m.provider}:${m.model}`),
     byModel: models,
     failures: failures.slice(),
@@ -170,6 +195,8 @@ export const resetUsageLedger = (nextRunId: string | null = null) => {
   failures = [];
   failedCalls = 0;
   duplicateSearchesReused = 0;
+  placesTextSearchCalls = 0;
+  placesDetailsCalls = 0;
   notify();
 };
 

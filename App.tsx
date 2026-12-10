@@ -6,6 +6,7 @@ import { LogTerminal } from './components/LogTerminal';
 import { ReportView } from './components/ReportView';
 import { TransparencyPanel } from './components/TransparencyPanel';
 import { OperatorConsole } from './components/OperatorConsole';
+import { DataKeyStatus } from './components/DataKeyStatus';
 import { AgentStatus, LLMProvider, ModelOverrides, ModelRole, OpenDataAuthConfig, OperatorTuning, RunConfig, SourceLearningStats, UniversalSettingsPayload } from './types';
 import { getOpenAIModelDefaults, loadModelOverrides, saveModelOverrides } from './services/modelOverrides';
 import { resolveProxyBaseUrl } from './services/proxyBaseUrl';
@@ -1326,6 +1327,7 @@ const App: React.FC = () => {
                   US-only address policy is disabled by default. Toggle via
                   <span className="font-mono"> featureFlags.usOnlyAddressPolicy</span>.
                 </p>
+                <DataKeyStatus />
                 <div>
                   <label className="block text-[10px] font-mono text-gray-500 mb-1">SOCRATA_APP_TOKEN</label>
                   <input
