@@ -1246,6 +1246,8 @@ export default {
       const out = {
         text: response.text,
         candidates: response.candidates || [],
+        // Token counts for the client's run-cost display.
+        usageMetadata: (response as any).usageMetadata || null,
       };
       return json(out, 200, corsHeaders);
     }

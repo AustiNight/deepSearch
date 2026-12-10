@@ -1,5 +1,5 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
-import { Agent, AgentStatus, AgentType, LogEntry, FinalReport, Finding, Skill, LLMProvider, ExhaustionMetrics, ModelOverrides, ModelRole, NormalizedSource, PrimaryRecordCoverage, Jurisdiction, SourceTaxonomy, RunConfig, RunMetrics, EvidenceRecoveryMetrics, ConfidenceQualityMetrics, ParcelResolutionMetrics, ReportSection, EvidenceGateDecision, DataGap, OpenDatasetMetadata, PriorityWeights, OperatorTuning, OperatorSnapshot, OperatorPhaseCard, OperatorExplainabilityEvent, SourceLearningStats } from '../types';
+import { RunError, Agent, AgentStatus, AgentType, LogEntry, FinalReport, Finding, Skill, LLMProvider, ExhaustionMetrics, ModelOverrides, ModelRole, NormalizedSource, PrimaryRecordCoverage, Jurisdiction, SourceTaxonomy, RunConfig, RunMetrics, EvidenceRecoveryMetrics, ConfidenceQualityMetrics, ParcelResolutionMetrics, ReportSection, EvidenceGateDecision, DataGap, OpenDatasetMetadata, PriorityWeights, OperatorTuning, OperatorSnapshot, OperatorPhaseCard, OperatorExplainabilityEvent, SourceLearningStats } from '../types';
 import { initializeGemini, generateSectorAnalysis as generateSectorAnalysisGemini, performDeepResearch as performDeepResearchGemini, critiqueAndFindGaps as critiqueAndFindGapsGemini, synthesizeGrandReport as synthesizeGrandReportGemini, extractResearchMethods as extractResearchMethodsGemini, validateReport as validateReportGemini, proposeTaxonomyGrowth as proposeTaxonomyGrowthGemini, classifyResearchVertical as classifyResearchVerticalGemini } from '../services/geminiService';
 import { initializeOpenAI, generateSectorAnalysis as generateSectorAnalysisOpenAI, performDeepResearch as performDeepResearchOpenAI, critiqueAndFindGaps as critiqueAndFindGapsOpenAI, synthesizeGrandReport as synthesizeGrandReportOpenAI, extractResearchMethods as extractResearchMethodsOpenAI, validateReport as validateReportOpenAI, proposeTaxonomyGrowth as proposeTaxonomyGrowthOpenAI, classifyResearchVertical as classifyResearchVerticalOpenAI } from '../services/openaiService';
 import { buildReportFromRawText, coerceReportData, looksLikeJsonText } from '../services/reportFormatter';
@@ -54,6 +54,10 @@ import {
   extractLikelyPersonName
 } from '../services/personDiscovery';
 import { redactSensitiveTextWithPatterns } from '../services/redaction';
+import { getUsageSnapshot, resetUsageLedger, summarizeFailures } from '../services/usageLedger';
+import { heuristicSubject, parseQueryUnderstanding, type QueryUnderstanding } from '../services/queryUnderstanding';
+import { resetOpenAISearchDedupe } from '../services/openaiService';
+import { resetGeminiSearchDedupe } from '../services/geminiService';
 import {
   EVIDENCE_RECOVERY_CACHE_TTL_MS,
   EVIDENCE_RECOVERY_MAX_CACHE_ENTRIES,
@@ -1570,8 +1574,19 @@ const normalizeHandle = (topic: string) => {
   return cleaned.length >= 3 ? cleaned.slice(0, 24) : '';
 };
 
-const buildSlotValues = (topic: string, nameVariants: string[], addressLike: boolean) => {
-  const cleaned = topic.trim();
+const buildSlotValues = (
+  topic: string,
+  nameVariants: string[],
+  addressLike: boolean,
+  understanding?: QueryUnderstanding,
+  subject?: string
+) => {
+  // Templates are filled with the extracted subject/entities, never the whole question.
+  // Address topics keep the address itself (it is already an entity).
+  const rawTopic = topic.trim();
+  const cleaned = addressLike ? rawTopic : ((subject || '').trim() || rawTopic);
+  const ent = understanding?.entities || {};
+  const pick = (value?: string) => (value && value.trim() ? [value.trim()] : [cleaned]);
   const addressVariants = addressLike ? uniqueList(normalizeAddressVariants(cleaned)) : [];
   const addressSlotValues = addressLike
     ? (addressVariants.length > 0 ? addressVariants : [cleaned])
@@ -1579,14 +1594,16 @@ const buildSlotValues = (topic: string, nameVariants: string[], addressLike: boo
   const topicVariants = addressLike
     ? (addressSlotValues.length > 0 ? addressSlotValues : [cleaned])
     : [cleaned];
-  const domain = extractDomainFromTopic(cleaned);
-  const city = extractCityFromTopic(cleaned);
-  const county = extractCountyFromTopic(cleaned);
-  const state = extractStateFromTopic(cleaned);
+  const domain = extractDomainFromTopic(rawTopic);
+  const city = (ent.city || '').trim() || extractCityFromTopic(rawTopic);
+  const county = (ent.county || '').trim() || extractCountyFromTopic(rawTopic);
+  const stateRaw = (ent.state || '').trim();
+  const state = (/^[A-Za-z]{2}$/.test(stateRaw) ? stateRaw.toUpperCase() : '') || extractStateFromTopic(rawTopic);
   const geoExpansion = buildGeoExpansion(city, state, county);
   const propertyAuthorityTerms = buildPropertyAuthorityTerms(state);
   const handle = normalizeHandle(cleaned);
-  const names = nameVariants.length > 0 ? nameVariants : [cleaned];
+  const names = nameVariants.length > 0 ? nameVariants : pick(ent.person);
+  const alternatives = (understanding?.alternatives || []).filter(a => a.toLowerCase() !== cleaned.toLowerCase());
   const countyValue = county ? [formatCountyWithState(county, state)] : [];
   const countyPrimary = geoExpansion.primaryCounty ? [geoExpansion.primaryCounty] : countyValue;
   const countyMetro = geoExpansion.metroCounties.length > 0 ? geoExpansion.metroCounties : countyPrimary;
@@ -1599,9 +1616,9 @@ const buildSlotValues = (topic: string, nameVariants: string[], addressLike: boo
     name: names,
     handle: handle ? [handle] : [],
     hometown: city ? [city] : [],
-    company: [cleaned],
+    company: pick(ent.company),
     companyDomain: domain ? [domain] : [],
-    product: [cleaned],
+    product: pick(ent.product),
     brandDomain: domain ? [domain] : [],
     city: city ? [city] : [],
     cityExpanded,
@@ -1614,17 +1631,17 @@ const buildSlotValues = (topic: string, nameVariants: string[], addressLike: boo
     propertyAuthorityPrimary: propertyAuthorityTerms.primary,
     propertyAuthoritySecondary: propertyAuthorityTerms.secondary,
     address: addressSlotValues,
-    event: [cleaned],
-    concept: [cleaned],
-    alternative: [],
+    event: pick(ent.event),
+    concept: pick(ent.concept),
+    alternative: alternatives,
     opposingConcept: [],
-    title: [cleaned],
-    condition: [cleaned],
-    drug: [],
-    law: [cleaned],
+    title: pick(ent.title),
+    condition: pick(ent.condition),
+    drug: ent.drug ? [ent.drug] : [],
+    law: pick(ent.law),
     statuteCitation: [],
     billName: [],
-    caseName: [cleaned],
+    caseName: pick(ent.caseName || ent.law),
     opposing: [],
     legalAction: [],
     state: state ? [state] : [],
@@ -1667,14 +1684,18 @@ const buildAddressDirectQueries = (slots: Record<string, unknown>) => {
 const buildTacticPacks = (
   taxonomy: { verticals: any[] },
   selectedVerticalIds: string[],
-  slots: Record<string, unknown>
+  slots: Record<string, unknown>,
+  relevantSubtopics?: Set<string>
 ) => {
   const packs: TacticPackEntry[] = [];
   const expandedAll: TacticPackEntry['expanded'] = [];
+  const useRelevance = Boolean(relevantSubtopics && relevantSubtopics.size > 0);
+  const relevantVerticals = new Set(Array.from(relevantSubtopics || []).map(key => key.split(':')[0]));
 
   for (const vertical of taxonomy.verticals || []) {
-    if (!selectedVerticalIds.includes(vertical.id)) continue;
+    if (!selectedVerticalIds.includes(vertical.id) && !(useRelevance && relevantVerticals.has(vertical.id))) continue;
     for (const subtopic of vertical.subtopics || []) {
+      if (useRelevance && !relevantSubtopics!.has(`${vertical.id}:${subtopic.id}`)) continue;
       const expandedForSubtopic: TacticPackEntry['expanded'] = [];
       for (const method of subtopic.methods || []) {
         const expanded = expandTacticTemplates(method.tactics || [], slots, { allowUnresolved: false });
@@ -1847,6 +1868,7 @@ export const useOverseer = () => {
   const [operatorExplainability, setOperatorExplainability] = useState<OperatorExplainabilityEvent[]>([]);
   const [sourceLearningUpdate, setSourceLearningUpdate] = useState<SourceLearningStats[] | null>(null);
   const [operatorTuning, setOperatorTuning] = useState<OperatorTuning>(() => defaultOperatorTuning());
+  const [runError, setRunError] = useState<RunError | null>(null);
   
   const findingsRef = useRef<Finding[]>([]);
   const runVersionRef = useRef(0);
@@ -1952,6 +1974,7 @@ export const useOverseer = () => {
     setAgents([]);
     setLogs([]);
     setReport(null);
+    setRunError(null);
     setFindings([]);
     setOperatorSnapshot(emptyOperatorSnapshot());
     setOperatorPhaseCards(emptyPhaseCards());
@@ -1960,9 +1983,16 @@ export const useOverseer = () => {
     findingsRef.current = [];
     phaseBudgetUsageRef.current = { phase05: 0, phase2b: 0, phase3b: 0 };
     queuedOperatorTuningRef.current = null;
+    resetUsageLedger(null);
     const runStartedAt = Date.now();
     const runMetrics: RunMetrics = {};
   }, []);
+
+  /** Show a previously saved report (history) without running anything. */
+  const showSavedReport = useCallback((saved: FinalReport) => {
+    resetRun('open_saved_report');
+    setReport(saved);
+  }, [resetRun]);
 
   const startResearch = useCallback(async (
     topic: string,
@@ -2011,13 +2041,28 @@ export const useOverseer = () => {
     const sourceLearningSeed = Array.isArray(runConfig?.sourceLearning) ? runConfig.sourceLearning : [];
     const sourceLearningByDomain = new Map(sourceLearningSeed.map((entry) => [entry.domain, entry]));
 
+    // Agents whose searches all failed. They stay FAILED even if a later step tries to mark them
+    // COMPLETE, and their "complete" log lines are shown as errors.
+    const failedAgentIds = new Map<string, string>();
     const addLog = (agentId: string, agentName: string, message: string, type: LogEntry['type'] = 'info') => {
       if (!isActive()) return;
+      if (type === 'success' && failedAgentIds.has(agentId)) {
+        message = `FAILED: ${failedAgentIds.get(agentId)} (${message})`;
+        type = 'error';
+      }
       const safeMessage = redactSensitiveTextWithPatterns(message, addressRedactionPatterns);
       appendLog(agentId, agentName, safeMessage, type);
     };
     const updateAgent = (id: string, updates: Partial<Agent>) => {
       if (!isActive()) return;
+      if (updates.status === AgentStatus.COMPLETE && failedAgentIds.has(id)) {
+        applyAgentUpdate(id, {
+          ...updates,
+          status: AgentStatus.FAILED,
+          reasoning: [`Search failed: ${failedAgentIds.get(id)}`, ...(updates.reasoning || [])]
+        });
+        return;
+      }
       applyAgentUpdate(id, updates);
     };
     const addAgent = (agent: Agent) => {
@@ -2042,6 +2087,10 @@ export const useOverseer = () => {
     setAgents([]);
     setLogs([]);
     setReport(null);
+    setRunError(null);
+    resetUsageLedger(runId);
+    resetOpenAISearchDedupe();
+    resetGeminiSearchDedupe();
     setFindings([]);
     setOperatorSnapshot(emptyOperatorSnapshot());
     setOperatorPhaseCards(emptyPhaseCards());
@@ -2136,11 +2185,15 @@ export const useOverseer = () => {
     };
     const taxonomy = getResearchTaxonomy();
     const taxonomySummary = summarizeTaxonomy(taxonomy);
-    const taxonomySummaryForClassifier = taxonomy.verticals.map(v => ({
-      id: v.id,
-      label: v.label,
-      blueprintFields: v.blueprintFields
-    }));
+    const taxonomySummaryForClassifier = taxonomy.verticals
+      .filter(v => v.id !== SYSTEM_TEST_VERTICAL_ID)
+      .map(v => ({
+        id: v.id,
+        label: v.label,
+        description: v.description,
+        blueprintFields: v.blueprintFields,
+        subtopics: (v.subtopics || []).map(sub => ({ id: sub.id, label: sub.label, description: sub.description }))
+      }));
     const verticalLabels = new Map(taxonomy.verticals.map(v => [v.id, v.label]));
     let taxonomyProposalBudget = Math.min(4, maxAgents);
     let taxonomyGrowthQueue = Promise.resolve();
@@ -2273,7 +2326,14 @@ export const useOverseer = () => {
       sources: NormalizedSource[];
       skipped?: boolean;
       skipReason?: 'latency_budget' | 'external_call_budget';
+      errors?: string[];
+      failedSearches?: number;
+      totalSearches?: number;
+      failed?: boolean;
     };
+    const agentOutcomes = { ran: 0, failed: 0 };
+    const runSourceUris = new Set<string>();
+    const runSourceDomains = new Set<string>();
 
     const formatGuardDetail = (phase: string, query?: string) => {
       if (!query) return phase;
@@ -2350,8 +2410,28 @@ export const useOverseer = () => {
         focus,
         query,
         logFn,
-        options
-      ));
+        { researchQuestion: topic, ...options }
+      )) as DeepResearchResult;
+      agentOutcomes.ran += 1;
+      (result?.sources || []).forEach((src: any) => {
+        if (!src?.uri) return;
+        runSourceUris.add(src.uri);
+        const domain = normalizeDomain(src.uri);
+        if (domain) runSourceDomains.add(domain);
+      });
+      updateSnapshot({ newSources: runSourceUris.size, newDomains: runSourceDomains.size });
+      const errors = Array.isArray(result?.errors) ? result.errors : [];
+      if (errors.length > 0 && (!result.sources || result.sources.length === 0)) {
+        // Zero sources because the calls failed: this agent did not complete its job.
+        const cause = errors[errors.length - 1];
+        failedAgentIds.set(agentId, cause);
+        agentOutcomes.failed += 1;
+        updateAgent(agentId, { status: AgentStatus.FAILED, reasoning: [`Search failed: ${cause}`] });
+        addLog(agentId, agentName, `FAILED: ${errors.length} search call(s) failed and no sources were found. Cause: ${cause}`, 'error');
+        result.failed = true;
+      } else if (errors.length > 0) {
+        addLog(agentId, agentName, `${errors.length} of ${result.totalSearches ?? '?'} search calls failed; continuing with ${result.sources.length} sources from the rest. Last error: ${errors[errors.length - 1]}`, 'warning');
+      }
       const elapsed = Date.now() - startedAt;
       if (Number.isFinite(elapsed) && elapsed > 0) {
         recentCallLatencies.push(elapsed);
@@ -2527,7 +2607,10 @@ export const useOverseer = () => {
             totalSources: 1,
             methodAudit: 'System test run'
           },
-          schemaVersion: 1
+          schemaVersion: 1,
+          runCost: getUsageSnapshot(),
+          query: topic,
+          completedAt: Date.now()
         });
 
         updateAgent(overseerId, { status: AgentStatus.COMPLETE });
@@ -2563,7 +2646,13 @@ export const useOverseer = () => {
         taxonomySummary: taxonomySummaryForClassifier,
         hintVerticalIds: hintVerticals
       }, modelOverrides, requestOptions));
+      if (classificationRaw?.error) {
+        // The very first AI call failed: nothing after it can work. Stop now with the real cause.
+        failureContext = 'planning call (classification)';
+        throw new Error(String(classificationRaw.error));
+      }
       let classification = normalizeClassification(classificationRaw, validVerticalIds, hintVerticals);
+      let understanding = parseQueryUnderstanding(classificationRaw, topic);
       const weightSummary = classification.verticals.map(v => `${v.id}:${v.weight.toFixed(2)}`).join(', ') || 'none';
       const selectedSummary = classification.selected.map(v => `${v.id}:${v.weight.toFixed(2)}`).join(', ') || 'none';
       logOperator(
@@ -2640,6 +2729,8 @@ export const useOverseer = () => {
               contextText
             }, modelOverrides, requestOptions));
             classification = normalizeClassification(classificationRaw, validVerticalIds, hintVerticals);
+            const reparsed = parseQueryUnderstanding(classificationRaw, topic);
+            if (reparsed.subject || reparsed.relevantSubtopics.length > 0) understanding = reparsed;
             const reweightSummary = classification.verticals.map(v => `${v.id}:${v.weight.toFixed(2)}`).join(', ') || 'none';
             const reselectedSummary = classification.selected.map(v => `${v.id}:${v.weight.toFixed(2)}`).join(', ') || 'none';
             logOperator(
@@ -2655,8 +2746,47 @@ export const useOverseer = () => {
 
       const selectedVerticals = classification.selected;
       const selectedVerticalIds = selectedVerticals.map(v => v.id);
-      const nameVariants = selectedVerticalIds.includes('individual') ? buildPersonNameVariants(topic) : [];
-      const personNameHint = selectedVerticalIds.includes('individual') ? extractLikelyPersonName(topic) : '';
+
+      // --- QUERY UNDERSTANDING: subject + entities drive every search template ---
+      let searchSubject = addressLike ? topic.trim() : understanding.subject;
+      if (!searchSubject) {
+        searchSubject = heuristicSubject(topic);
+        logOperator(
+          'PHASE 0: QUERY UNDERSTANDING',
+          'planner returned no subject',
+          'derive subject from the request text',
+          `subject "${searchSubject}" (heuristic; searches may be less precise)`,
+          'warning'
+        );
+      }
+      const relevantSubtopicSet = new Set(
+        understanding.relevantSubtopics.filter(key => {
+          const [vId, sId] = key.split(':');
+          return taxonomy.verticals.some(v => v.id === vId && (v.subtopics || []).some(sub => sub.id === sId));
+        })
+      );
+      const entitySummary = Object.entries(understanding.entities).map(([k, v]) => `${k}=${v}`).join(', ') || 'none';
+      logOperator(
+        'PHASE 0: QUERY UNDERSTANDING',
+        `subject "${searchSubject}" · type ${understanding.questionType}${understanding.timeSensitive ? ' · time-sensitive' : ''}`,
+        `entities ${entitySummary}${understanding.alternatives.length > 0 ? ` · compare ${understanding.alternatives.join(' vs ')}` : ''}`,
+        relevantSubtopicSet.size > 0
+          ? `relevant subtopics ${Array.from(relevantSubtopicSet).join(', ')}`
+          : 'planner marked no subtopics relevant; using every subtopic of the selected verticals',
+        relevantSubtopicSet.size > 0 ? 'action' : 'warning'
+      );
+      if (understanding.ambiguityNote) {
+        logOperator(
+          'PHASE 0: QUERY UNDERSTANDING',
+          'request is ambiguous',
+          'research the readings below; the report should separate them',
+          understanding.ambiguityNote,
+          'warning'
+        );
+      }
+      const personTopic = understanding.entities.person || (addressLike ? topic : searchSubject);
+      const nameVariants = selectedVerticalIds.includes('individual') ? buildPersonNameVariants(personTopic) : [];
+      const personNameHint = selectedVerticalIds.includes('individual') ? extractLikelyPersonName(personTopic) : '';
       const blueprintSelections = selectedVerticalIds.map(id => {
         const vertical = taxonomy.verticals.find(v => v.id === id);
         return {
@@ -2699,7 +2829,7 @@ export const useOverseer = () => {
         );
       }
 
-      const slotValues = buildSlotValues(topic, nameVariants, addressLike);
+      const slotValues = buildSlotValues(topic, nameVariants, addressLike, understanding, searchSubject);
       const slotValuesAny = slotValues as Record<string, unknown>;
       const addressScope = addressLike ? classifyAddressScope({ topic, slots: slotValuesAny }) : undefined;
       const jurisdiction = buildJurisdictionFromSlots(slotValuesAny, addressLike, addressScope);
@@ -2708,10 +2838,10 @@ export const useOverseer = () => {
       const unsupportedJurisdictionGap = null;
       const companyDomainHint = Array.isArray(slotValuesAny.companyDomain) ? String(slotValuesAny.companyDomain[0] || '') : '';
       const brandDomainHint = Array.isArray(slotValuesAny.brandDomain) ? String(slotValuesAny.brandDomain[0] || '') : '';
-      const { packs: tacticPacks, expandedAll: expandedTactics } = buildTacticPacks(taxonomy, selectedVerticalIds, slotValues);
+      const { packs: tacticPacks, expandedAll: expandedTactics } = buildTacticPacks(taxonomy, selectedVerticalIds, slotValues, relevantSubtopicSet);
       const topicVariants = addressLike && Array.isArray(slotValuesAny.topic)
         ? slotValuesAny.topic.map(value => String(value || '').trim()).filter(Boolean)
-        : [topic];
+        : [searchSubject];
       const addressDirectQueries = addressLike && !enforceUsOnlyPolicy
         ? buildAddressDirectQueries(slotValues as Record<string, unknown>)
         : [];
@@ -2805,11 +2935,16 @@ export const useOverseer = () => {
       const templateContextText = limitedTemplates.join(' | ')
         + (uniqueTemplates.length > templateLimit ? ` | +${uniqueTemplates.length - templateLimit} more` : '');
       const researchContextText = [
+        `User Request: ${topic}`,
+        `Subject: ${searchSubject}`,
+        `Question Type: ${understanding.questionType}${understanding.timeSensitive ? ' (time-sensitive: prefer the newest sources)' : ''}`,
+        `Entities: ${entitySummary}`,
+        ...(understanding.ambiguityNote ? [`Ambiguity: ${understanding.ambiguityNote}`] : []),
         `Selected Verticals: ${selectedVerticals.map(v => `${v.id}:${v.weight.toFixed(2)}`).join(', ') || 'none'}`,
         `Blueprint Fields: ${blueprintSummaryText || 'none'}`,
         `Taxonomy Subtopics: ${taxonomySummaryText || 'none'}`,
         `Tactic Templates: ${templateContextText || 'none'}`
-      ].join('\n').substring(0, 8000);
+      ].join('\n');
 
       const buildPackLabelForQuery = (query: string) => {
         const meta = methodQueryMeta.get(query);
@@ -2907,7 +3042,7 @@ export const useOverseer = () => {
         : (selectedVerticalIds.includes('individual') ? METHOD_DISCOVERY_TEMPLATES_PERSON : METHOD_DISCOVERY_TEMPLATES_GENERAL);
       const discoveryTopics = nameVariants.length > 0
         ? nameVariants
-        : (selectedVerticalIds.includes('individual') && personNameHint ? [personNameHint] : (addressLike ? topicVariants : [topic]));
+        : (selectedVerticalIds.includes('individual') && personNameHint ? [personNameHint] : topicVariants);
       const discoveryTemplateQueries = uniqueList(
         discoveryTemplates.flatMap(t => discoveryTopics.map(name => t.replace('{topic}', name)))
       );
@@ -2944,7 +3079,24 @@ export const useOverseer = () => {
         ? orderAddressMethodDiscoveryQueries(discoveryQueriesWithOpenData)
         : discoveryQueriesWithOpenData;
       discoveryTemplateQueries.forEach(q => registerMethodQuery(q, { source: 'method_discovery_template' }));
-      if (orderedDiscoveryQueries.length > 0) {
+      // Method discovery searches for "how to research X". That helps open-ended subjects
+      // (people, companies, places, addresses); for direct questions the planner's own searches
+      // answer the question, so method scouting is not relevant and is skipped (logged).
+      const directQuestionTypes = new Set(['fact', 'how_to', 'comparison', 'buying', 'current_events']);
+      const skipMethodDiscovery = !addressLike
+        && directQuestionTypes.has(understanding.questionType)
+        && !selectedVerticalIds.includes('individual');
+      if (skipMethodDiscovery && orderedDiscoveryQueries.length > 0) {
+        logOperator(
+          'PHASE 0.5: METHOD DISCOVERY',
+          `not relevant for a ${understanding.questionType} question`,
+          'skip "how to research" scouts; direct searches answer the question',
+          `would have run: ${orderedDiscoveryQueries.join(' | ')}`,
+          'info'
+        );
+        setPhaseCardState("0.5", { status: "skipped", reason: `not relevant for ${understanding.questionType} question` });
+      }
+      if (orderedDiscoveryQueries.length > 0 && !skipMethodDiscovery) {
         logOperator(
           'PHASE 0.5: METHOD DISCOVERY',
           'collect method candidates',
@@ -3056,33 +3208,64 @@ export const useOverseer = () => {
           }));
         })
         .filter((sector) => Boolean(sector?.initialQuery)) as Array<{ name: string; focus: string; initialQuery: string; priority: number }>;
-      const queryTopic = addressLike && topicVariants.length > 0 ? topicVariants[0] : topic;
+      const queryTopic = topicVariants.length > 0 ? topicVariants[0] : searchSubject;
       const verticalSeeds = subtopicSectors.length > 0
         ? []
         : buildVerticalSeedSectors(selectedVerticals, verticalLabels, queryTopic, priorityWeights.sector);
+      if (sectorPlan?.error) {
+        logOperator(
+          'PHASE 1: DIMENSIONAL MAPPING',
+          'sector planner call failed',
+          'continue with direct + template searches',
+          String(sectorPlan.error),
+          'error'
+        );
+      }
+      // Direct searches from query understanding answer the question itself; they run first.
+      const directSectors = understanding.searchQueries.map((query, index) => ({
+        name: `Direct Answer ${index + 1}`,
+        focus: `Answer the request: ${topic}`,
+        initialQuery: query,
+        priority: 1
+      }));
       let sectors = [
-        ...subtopicSectors,
-        ...verticalSeeds,
+        ...directSectors,
         ...rawSectors.map((sector: any, index: number) => {
           const name = sector?.name || sector?.title || `Researcher ${index + 1}`;
           const focus = sector?.focus || sector?.dimension || name || "General Research";
           const initialQuery = sector?.initialQuery || sector?.initial_query || `${queryTopic} ${focus}`;
           const rawPriority = typeof sector?.priority === 'number' ? sector.priority : priorityWeights.sector.rawSectorBase;
           return { ...sector, name, focus, initialQuery, priority: clamp(rawPriority, 0, 1) };
-        })
+        }),
+        ...subtopicSectors,
+        ...verticalSeeds
       ];
 
+      // De-duplicate by the query itself (case, quotes and spacing ignored).
       const sectorSeen = new Set<string>();
+      const droppedDuplicateSectors: string[] = [];
       sectors = sectors.filter((sector) => {
-        const key = `${sector.name}|${sector.initialQuery}`;
-        if (sectorSeen.has(key)) return false;
+        const key = String(sector.initialQuery || '').toLowerCase().replace(/["'“”]/g, '').replace(/\s+/g, ' ').trim();
+        if (!key || sectorSeen.has(key)) {
+          droppedDuplicateSectors.push(sector.initialQuery);
+          return false;
+        }
         sectorSeen.add(key);
         return true;
       });
+      if (droppedDuplicateSectors.length > 0) {
+        logOperator(
+          'PHASE 1: DIMENSIONAL MAPPING',
+          `merge ${droppedDuplicateSectors.length} duplicate sector queries`,
+          'run each distinct search once',
+          droppedDuplicateSectors.join(' | '),
+          'info'
+        );
+      }
 
       updateAgent(overseerId, { 
         reasoning: [...overseer.reasoning, `Identified ${sectors.length} critical sectors`, ...sectors.map((s:any) => `• ${s.name}: ${s.focus}`)],
-        status: AgentStatus.IDLE 
+        status: AgentStatus.THINKING
       });
 
       if (sectors.length === 0) sectors.push({ name: "General Researcher", focus: "Overview", initialQuery: queryTopic });
@@ -3091,7 +3274,7 @@ export const useOverseer = () => {
           ? tacticPackQueries
           : uniqueList(
             (isAddressLike(topic) ? METHOD_TEMPLATES_ADDRESS : METHOD_TEMPLATES_GENERAL)
-              .flatMap(t => (addressLike ? topicVariants : [topic]).map(value => t.replace('{topic}', value)))
+              .flatMap(t => topicVariants.map(value => t.replace('{topic}', value)))
           );
         const needed = minAgents - sectors.length;
         for (let i = 0; i < needed; i++) {
@@ -3106,15 +3289,13 @@ export const useOverseer = () => {
       }
       if (sectors.length > maxAgents) {
         const trimmed = sectors.slice(0, maxAgents);
-        if (subtopicSectors.length > maxAgents) {
-          logOperator(
-            'PHASE 1: AGENT CAP',
-            'subtopic packs exceed cap',
-            'trim sector list',
-            `cap ${maxAgents}, packs ${subtopicSectors.length}`,
-            'warning'
-          );
-        }
+        logOperator(
+          'PHASE 1: AGENT CAP',
+          `planned ${sectors.length} sectors, Max Agents setting is ${maxAgents}`,
+          `run the first ${maxAgents} (direct answers and planner sectors first)`,
+          `not run: ${sectors.slice(maxAgents).map((s: any) => s.initialQuery).join(' | ')}`,
+          'warning'
+        );
         sectors = trimmed;
       }
       sectors.forEach((s: any) => usedQueries.add(s.initialQuery));
@@ -3123,17 +3304,17 @@ export const useOverseer = () => {
       const methodTemplates = isAddressLike(topic) ? METHOD_TEMPLATES_ADDRESS : METHOD_TEMPLATES_GENERAL;
       const methodQueriesBase = tacticPackQueries.length > 0
         ? tacticPackQueries
-        : uniqueList(methodTemplates.flatMap(t => (addressLike ? topicVariants : [topic]).map(value => t.replace('{topic}', value))));
+        : uniqueList(methodTemplates.flatMap(t => topicVariants.map(value => t.replace('{topic}', value))));
       if (tacticPackQueries.length === 0) {
         methodQueriesBase.forEach(q => registerMethodQuery(q, { source: 'method_template_fallback' }));
       }
       const methodQueriesFromKB = uniqueList(
-        (addressLike ? topicVariants : [topic]).flatMap(value => knowledgeBase.domains.map(d => `site:${d} ${value}`))
+        topicVariants.flatMap(value => knowledgeBase.domains.map(d => `site:${d} ${value}`))
       );
       const methodQueriesFromKBMethods = uniqueList(
         (knowledgeBase.methods || []).flatMap((q) =>
           q.includes('{topic}')
-            ? (addressLike ? topicVariants : [topic]).map(value => q.replace('{topic}', value))
+            ? topicVariants.map(value => q.replace('{topic}', value))
             : [q]
         )
       );
@@ -3286,6 +3467,11 @@ export const useOverseer = () => {
           });
 
           await runSafely(Promise.all(agentPromises));
+          if (agentOutcomes.ran > 0 && agentOutcomes.failed === agentOutcomes.ran) {
+            const summary = summarizeFailures(getUsageSnapshot());
+            failureContext = `all ${agentOutcomes.ran} research agents failed`;
+            throw new Error(summary?.message || 'every search call failed');
+          }
         }
 
         const maxAdditionalAgents = Math.max(0, maxAgents - roundSectors.length);
@@ -3557,8 +3743,6 @@ export const useOverseer = () => {
           status: "running"
         });
         updateSnapshot({
-          newDomains: metrics.newDomains,
-          newSources: metrics.newSources,
           preferredHitRate: clamp01(preferredHitRate)
         });
         const baseStop = shouldStopAfterRound(round, metrics);
@@ -3784,14 +3968,14 @@ export const useOverseer = () => {
         const exhaustTemplates = isAddressLike(topic) ? METHOD_TEMPLATES_ADDRESS : METHOD_TEMPLATES_GENERAL;
         const exhaustBase = tacticPackQueries.length > 0
           ? tacticPackQueries
-          : uniqueList(exhaustTemplates.flatMap(t => (addressLike ? topicVariants : [topic]).map(value => t.replace('{topic}', value))));
+          : uniqueList(exhaustTemplates.flatMap(t => topicVariants.map(value => t.replace('{topic}', value))));
         const exhaustFromDomains = uniqueList(
-          (addressLike ? topicVariants : [topic]).flatMap(value => knowledgeBase.domains.map(d => `site:${d} ${value}`))
+          topicVariants.flatMap(value => knowledgeBase.domains.map(d => `site:${d} ${value}`))
         );
         const exhaustFromMethods = uniqueList(
           (knowledgeBase.methods || []).flatMap((q) =>
             q.includes('{topic}')
-              ? (addressLike ? topicVariants : [topic]).map(value => q.replace('{topic}', value))
+              ? topicVariants.map(value => q.replace('{topic}', value))
               : [q]
           )
         );
@@ -5078,10 +5262,25 @@ export const useOverseer = () => {
       });
       setSourceLearningUpdate(Array.from(nextLearningMap.values()).sort((a, b) => b.lastSeenAt - a.lastSeenAt).slice(0, 300));
 
+      const finalUsage = getUsageSnapshot();
       setReportSafe({
         ...reportWithDiagnostics,
-        propertyDossier: propertyDossier ?? undefined
+        propertyDossier: propertyDossier ?? undefined,
+        runCost: finalUsage,
+        query: topic,
+        completedAt: Date.now()
       });
+      const usageFailures = summarizeFailures(finalUsage);
+      if (usageFailures && isActive()) {
+        setRunError({
+          message: `${usageFailures.count} AI/search call(s) failed during this run; the report was built from the calls that succeeded. Last error: ${usageFailures.message}`,
+          kind: usageFailures.kind,
+          stage: 'during research',
+          topic,
+          at: Date.now(),
+          fatal: false
+        });
+      }
       
       updateAgent(overseerId, { status: AgentStatus.COMPLETE });
       logOperator(
@@ -5091,6 +5290,7 @@ export const useOverseer = () => {
         undefined,
         'success'
       );
+      setIsRunningSafe(false);
 
     } catch (e: any) {
       if (signal.aborted || runVersionRef.current !== runVersion || e?.name === 'AbortError') {
@@ -5112,9 +5312,22 @@ export const useOverseer = () => {
         'error'
       );
       updateAgent(overseerId, { status: AgentStatus.FAILED });
-      if (e.message && (e.message.toLowerCase().includes("api key") || e.message.includes("401"))) {
-        setIsRunningSafe(false);
+      const usageFailures = summarizeFailures(getUsageSnapshot());
+      setOperatorPhaseCards((prev) => prev.map((card) => (
+        card.status === 'running' ? { ...card, status: 'stopped', reason: `run failed: ${safeErrorMessage}` } : card
+      )));
+      if (isActive()) {
+        setRunError({
+          message: safeErrorMessage,
+          kind: usageFailures?.kind || 'other',
+          stage: failureContext || 'run',
+          topic,
+          at: Date.now(),
+          fatal: true
+        });
       }
+      // Always leave the running state so the user can retry; the agents and logs stay visible.
+      setIsRunningSafe(false);
     }
   }, [skills, queueExplainability, setPhaseCardState]);
 
@@ -5125,6 +5338,8 @@ export const useOverseer = () => {
     isRunning,
     startResearch,
     resetRun,
+    showSavedReport,
+    runError,
     skills,
     operatorSnapshot,
     operatorPhaseCards,

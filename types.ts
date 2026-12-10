@@ -252,6 +252,26 @@ export interface FinalReport {
   };
   schemaVersion?: number;
   propertyDossier?: PropertyDossier;
+  /** Usage + list-price cost of the run that produced this report (display only). */
+  runCost?: import('./services/usageLedger').UsageSnapshot;
+  /** The request as the user typed it, and when the run finished. */
+  query?: string;
+  completedAt?: number;
+  /** Set when the report was opened from (or saved to) browser history. */
+  savedId?: string;
+}
+
+export interface RunError {
+  /** Plain-language cause shown in the error banner. */
+  message: string;
+  /** network | auth | rate_limit | config | server | request | other */
+  kind: string;
+  /** Where in the run it failed. */
+  stage: string;
+  topic: string;
+  at: number;
+  /** True when the run stopped; false when the run continued but some calls failed. */
+  fatal: boolean;
 }
 
 export type IsoDateString = string;

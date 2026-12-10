@@ -4,6 +4,7 @@ import ReactMarkdown from 'react-markdown';
 import { Download, FileText, ShieldCheck, AlertTriangle, ExternalLink } from 'lucide-react';
 import { ReportVisualizations } from './ReportVisualizations';
 import { ColumnAlignment, ReportDataTable } from './ReportDataTable';
+import { RunCostPanel } from './RunCostPanel';
 
 interface Props {
   report: FinalReport;
@@ -455,16 +456,19 @@ export const ReportView: React.FC<Props> = ({ report }) => {
   };
 
   return (
-    <div className="report-print bg-cyber-gray border border-gray-700 rounded-lg p-8 max-w-4xl mx-auto shadow-2xl print:bg-white print:text-black print:border-gray-300 print:shadow-none print:max-w-none print:mx-0 print:rounded-none">
+    <div className="report-print bg-cyber-gray border border-gray-700 rounded-lg p-4 sm:p-8 max-w-4xl mx-auto shadow-2xl print:bg-white print:text-black print:border-gray-300 print:shadow-none print:max-w-none print:mx-0 print:rounded-none">
       <div className="hidden print:block mb-4 border-b border-gray-300 pb-2 text-xs text-gray-600">
         <div className="flex items-center justify-between">
           <span className="font-semibold text-gray-700">DeepSearch Report</span>
           <span>Generated {formatDisplayDate(printDate)}</span>
         </div>
       </div>
-      <div className="flex justify-between items-start border-b border-gray-700 pb-6 mb-6 print:border-gray-300">
-        <div>
-           <h1 className="text-3xl font-bold text-white mb-2">{report.title}</h1>
+      <div className="flex flex-col sm:flex-row sm:justify-between items-start gap-3 border-b border-gray-700 pb-6 mb-6 print:border-gray-300">
+        <div className="min-w-0">
+           {report.query && (
+             <div className="text-xs font-mono text-gray-500 mb-1 break-words">Request: {report.query}</div>
+           )}
+           <h1 className="text-2xl sm:text-3xl font-bold text-white mb-2 break-words">{report.title}</h1>
            <div className={`flex items-center gap-2 text-sm ${isOverseerVerified ? 'text-cyber-green' : 'text-yellow-400'}`}>
              {isOverseerVerified ? <ShieldCheck className="w-4 h-4" /> : <AlertTriangle className="w-4 h-4" />}
              <span>
@@ -472,7 +476,7 @@ export const ReportView: React.FC<Props> = ({ report }) => {
              </span>
            </div>
         </div>
-        <div className="flex items-center gap-2 print:hidden">
+        <div className="flex flex-wrap items-center gap-2 shrink-0 print:hidden">
           <button
             onClick={exportPdf}
             className="flex items-center gap-2 px-4 py-2 bg-cyber-blue/20 hover:bg-cyber-blue/30 rounded-md text-sm transition-colors text-cyber-blue"
@@ -487,6 +491,12 @@ export const ReportView: React.FC<Props> = ({ report }) => {
           </button>
         </div>
       </div>
+
+      {report.runCost && (
+        <div className="mb-6 print:hidden">
+          <RunCostPanel snapshot={report.runCost} compact />
+        </div>
+      )}
 
       {!isCoverageComplete && missingEntries.length > 0 && (
         <div className="mb-6 rounded-lg border border-yellow-500/50 bg-yellow-500/10 p-4 text-sm text-yellow-100">

@@ -15,7 +15,9 @@ const buildApiFetchHint = (url: string) => {
     if (crossOrigin) {
       return ` Cross-origin API target (${target.origin}) detected. Ensure ALLOWED_ORIGINS includes ${window.location.origin} and that Cloudflare Access session/auth is valid for ${target.origin}.`;
     }
-    return " API request appears same-origin. If this persists, re-authenticate with Cloudflare Access and retry.";
+    // Same-origin and the Access probe did not see a login redirect: this is a network-level
+    // failure (offline, DNS, connection reset, server unreachable), not an Access problem.
+    return " The DeepSearch server could not be reached (network error). Check your internet connection and retry.";
   } catch (_) {
     return "";
   }
@@ -83,7 +85,7 @@ export const apiFetch = async (path: string, init?: RequestInit) => {
     if ((error as any)?.name === "AbortError") throw error;
     const accessAuthMessage = await diagnoseAccessAuthFailure(url);
     const message = accessAuthMessage || (error instanceof Error ? error.message : String(error ?? "Unknown fetch error"));
-    const hint = buildApiFetchHint(url);
+    const hint = accessAuthMessage ? "" : buildApiFetchHint(url);
     throw new Error(`Failed to fetch API endpoint ${url}: ${message}${hint}`);
   }
 };

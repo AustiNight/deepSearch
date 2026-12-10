@@ -21,6 +21,9 @@ import {
 } from "./sourceNormalization";
 import { writeRawSynthesisDebug } from "./storagePolicy";
 import { fetchSocrataDiscoveryRag, fetchSocrataSodaRag } from "./socrataRagClient";
+import { recordAiFailure, recordDuplicateSearchReused, recordGeminiResponse } from "./usageLedger";
+import { SearchDedupe } from "./searchDedupe";
+import { buildClassifierPrompt, extractQueryList, type ClassifierTaxonomyEntry } from "./queryUnderstanding";
 
 const PROXY_BASE_URL = resolveProxyBaseUrl();
 const USE_PROXY = PROXY_BASE_URL.length > 0;
@@ -36,7 +39,24 @@ export const initializeGemini = (apiKey?: string) => {
   genAI = new GoogleGenAI({ apiKey });
 };
 
+// Every Gemini call goes through here so the run's usage ledger sees it (record only, never blocks).
 const callGemini = async (payload: { model: string; contents: any; config?: any }, options?: RequestOptions) => {
+  try {
+    const response: any = await callGeminiRaw(payload, options);
+    recordGeminiResponse(payload.model, response);
+    return response;
+  } catch (error) {
+    if ((error as any)?.name !== 'AbortError') recordAiFailure('google', error);
+    throw error;
+  }
+};
+
+const toSafeErrorMessage = (error: unknown) => {
+  const raw = error instanceof Error ? error.message : String(error ?? "Unknown error");
+  return raw.replace(/key=[A-Za-z0-9_-]+/gi, "key=[redacted]").replace(/AIza[0-9A-Za-z_-]+/g, "[redacted]");
+};
+
+const callGeminiRaw = async (payload: { model: string; contents: any; config?: any }, options?: RequestOptions) => {
   if (USE_PROXY) {
     const res = await apiFetch("/api/gemini/generateContent", {
       method: 'POST',
@@ -62,72 +82,21 @@ const storeRawSynthesis = (raw: string, attempt: "initial" | "retry") => {
 
 export const classifyResearchVertical = async (input: {
   topic: string;
-  taxonomySummary: Array<{ id: string; label: string; blueprintFields?: string[] }>;
+  taxonomySummary: ClassifierTaxonomyEntry[];
   hintVerticalIds?: string[];
   contextText?: string;
 }, _modelOverrides?: ModelOverrides, options?: RequestOptions) => {
-  const summaryLines = input.taxonomySummary.map((v) => {
-    const fields = Array.isArray(v.blueprintFields) && v.blueprintFields.length > 0
-      ? ` fields: ${v.blueprintFields.join(", ")}`
-      : "";
-    return `${v.id} (${v.label})${fields}`;
-  }).join("\n");
-  const hints = Array.isArray(input.hintVerticalIds) && input.hintVerticalIds.length > 0
-    ? input.hintVerticalIds.join(", ")
-    : "none";
-  const contextSnippet = input.contextText || "";
-
-  const prompt = `
-    Topic: "${input.topic}"
-    Vertical Hints: ${hints}
-
-    Available Verticals:
-    ${summaryLines}
-
-    Optional Context:
-    ${contextSnippet || "none"}
-
-    Task: Classify the topic into one or more verticals from the list above.
-    Return JSON with:
-    - verticals: [{ id, weight, reason }]
-    - isUncertain: boolean
-    - confidence: number (0-1)
-    Notes:
-    - Weights must sum to 1.
-    - Include multiple verticals if the topic spans them (hybrid).
-    - If unsure, set isUncertain true and lower confidence.
-  `;
-
+  const prompt = buildClassifierPrompt({ ...input, currentDate: new Date().toDateString() });
   try {
     const response = await callGemini({
       model: GEMINI_MODEL_FAST,
       contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            verticals: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  id: { type: Type.STRING },
-                  weight: { type: Type.NUMBER },
-                  reason: { type: Type.STRING }
-                }
-              }
-            },
-            isUncertain: { type: Type.BOOLEAN },
-            confidence: { type: Type.NUMBER },
-            notes: { type: Type.STRING }
-          }
-        }
-      }
+      config: { responseMimeType: "application/json" }
     }, options);
     return parseJsonFromText(response.text || "{}");
   } catch (error) {
-    return { verticals: [], isUncertain: true, confidence: 0 };
+    if ((error as any)?.name === 'AbortError') throw error;
+    return { verticals: [], isUncertain: true, confidence: 0, error: toSafeErrorMessage(error) };
   }
 };
 
@@ -454,7 +423,11 @@ export const generateSectorAnalysis = async (
     Break this topic down into 8-12 DISTINCT SECTORS or DIMENSIONS that require separate investigation.
     Examples: "Economic Impact", "Technical Architecture", "Competitor Landscape", "Historical Context", "Future Risks".
     
+    If the topic is a specific question, the first sectors must answer each part of the question directly.
+
     Do NOT just give generic names. Make the tasks specific and include a concrete initialQuery for each sector.
+    Each initialQuery is sent verbatim to a web search engine: write it as a precise search query built
+    from the subject and specific terms (names, dates, places, numbers), never the user's whole question.
     Ensure sectors collectively cover blueprint fields and key taxonomy subtopics.
     If you include any Socrata discovery or SODA requests in an initialQuery, you MUST first consult the RAG reference above.
     Cite the exact parameter rules and endpoint format from the RAG in the sector output and include \`ragEvidence\` with the chunk ids you used (e.g., ["section-purpose-1"]).
@@ -496,15 +469,9 @@ export const generateSectorAnalysis = async (
 
     return parseJsonFromText(response.text || "{}");
   } catch (error) {
+    if ((error as any)?.name === 'AbortError') throw error;
     console.error("Sector analysis failed:", error);
-    return {
-      sectors: [
-        { name: "Generalist", focus: "General Overview", initialQuery: `${topic} overview` },
-        { name: "Critic", focus: "Critical Analysis", initialQuery: `${topic} problems and failures` },
-        { name: "Futurist", focus: "Future Outlook", initialQuery: `${topic} future trends` }
-      ],
-      reasoning: "Fallback due to error."
-    };
+    return { sectors: [], reasoning: "Sector analysis failed.", error: toSafeErrorMessage(error) };
   }
 };
 
@@ -519,12 +486,44 @@ const logSourceDiagnostics = (
   logCallback(formatSourceDiagnosticsMessage({ ...input, provider: "google" }));
 };
 
+type SearchResult = { text: string; sources: NormalizedSource[]; error?: string };
+
+// Run-scoped: identical or near-identical searches inside one run reuse the first result.
+const searchDedupe = new SearchDedupe<SearchResult>();
+export const resetGeminiSearchDedupe = () => searchDedupe.reset();
+
 const singleSearch = async (
   query: string,
   context: string = "",
   logCallback?: (msg: string) => void,
   options?: RequestOptions
-): Promise<{ text: string; sources: NormalizedSource[] }> => {
+): Promise<SearchResult> => {
+  const earlier = searchDedupe.find(query);
+  if (earlier) {
+    const reused = await earlier.value;
+    if (!reused.error) {
+      recordDuplicateSearchReused();
+      logCallback?.(
+        earlier.exact
+          ? `Duplicate search skipped; reusing results already fetched this run for "${earlier.query}".`
+          : `Near-duplicate of "${earlier.query}"; reusing its results instead of searching again.`
+      );
+      return reused;
+    }
+  }
+  const promise = singleSearchUncached(query, context, logCallback, options);
+  searchDedupe.remember(query, promise);
+  const result = await promise;
+  if (result.error) searchDedupe.forget(promise);
+  return result;
+};
+
+const singleSearchUncached = async (
+  query: string,
+  context: string = "",
+  logCallback?: (msg: string) => void,
+  options?: RequestOptions
+): Promise<SearchResult> => {
     try {
         const response = await callGemini({
             model: GEMINI_MODEL_FAST,
@@ -577,8 +576,10 @@ const singleSearch = async (
         return { text, sources };
     } catch (e) {
         if ((e as any)?.name === 'AbortError') throw e;
+        const message = toSafeErrorMessage(e);
+        logCallback?.(`SEARCH FAILED for "${query}": ${message}`);
         console.warn(`Search failed for ${query}`, e);
-        return { text: "", sources: [] };
+        return { text: "", sources: [], error: message };
     }
 };
 
@@ -588,18 +589,8 @@ type DeepResearchModelOptions = {
   l1Role?: ModelRole;
   l2Role?: ModelRole;
   signal?: AbortSignal;
-};
-
-const sanitizeDrillQueries = (queries: unknown[]): string[] => {
-  const normalized = (Array.isArray(queries) ? queries : []).map((entry) => {
-    if (typeof entry === "string") return entry.trim();
-    if (entry && typeof entry === "object") {
-      const candidate = (entry as any).query || (entry as any).text || (entry as any).q || (entry as any).value;
-      return typeof candidate === "string" ? candidate.trim() : "";
-    }
-    return "";
-  }).filter(Boolean);
-  return Array.from(new Set(normalized));
+  /** The user's original request, so follow-up searches stay on what was asked. */
+  researchQuestion?: string;
 };
 
 export const performDeepResearch = async (
@@ -610,32 +601,42 @@ export const performDeepResearch = async (
   options?: DeepResearchModelOptions
 ) => {
     const currentDate = new Date().toDateString();
+    const questionLine = options?.researchQuestion ? ` Research question: ${options.researchQuestion}.` : '';
     
     // Step 1: Broad Search
     logCallback(`Initiating Level 1 Scan: "${initialQuery}"`);
     const level1 = await singleSearch(
       initialQuery,
-      `Current Date: ${currentDate}. Agent: ${agentName}. Focus: ${focus}`,
+      `Current Date: ${currentDate}. Agent: ${agentName}. Focus: ${focus}.${questionLine}`,
       logCallback,
       { signal: options?.signal }
     );
     
-    if (!level1.text) return { text: "Search failed.", sources: [] };
+    if (level1.error) {
+      return { text: "", sources: [], errors: [level1.error], failedSearches: 1, totalSearches: 1 };
+    }
+    if (!level1.text) {
+      logCallback("Level 1 search returned no text; no follow-up searches to plan.");
+      return { text: "", sources: level1.sources, errors: [], failedSearches: 0, totalSearches: 1 };
+    }
 
     // Step 2: Analyze & Generate Drill-Down Queries
     logCallback("Analyzing L1 data for gaps. Generating verification queries...");
     const drillDownPrompt = `
         Source Material: "${level1.text}"
+        ${options?.researchQuestion ? `Research question: "${options.researchQuestion}"` : ''}
         
         You are ${agentName}. Your focus is ${focus}.
         Analyze the search results above.
         Identify 3 specific claims, numbers, or sub-topics that are VAGUE, SUSPICIOUS, or KEY to the topic but lack detail.
         
         Generate 3 specific follow-up Google Search queries to drill deeper into these specific points.
-        Return JSON.
+        Each query is sent verbatim to a search engine: use specific names, dates and numbers.
+        Return JSON only, with this shape: { "queries": ["query 1", "query 2", "query 3"] }
     `;
 
     let drillQueries: string[] = [];
+    const errors: string[] = [];
     try {
         const planResp = await callGemini({
             model: GEMINI_MODEL_FAST,
@@ -651,19 +652,26 @@ export const performDeepResearch = async (
             }
         }, { signal: options?.signal });
         const plan = parseJsonFromText(planResp.text || "{}");
-        drillQueries = sanitizeDrillQueries(plan?.queries);
+        drillQueries = extractQueryList(plan);
+        if (drillQueries.length === 0) {
+          logCallback("Follow-up planner returned no queries; Level 2 drill-down not run for this agent.");
+        }
     } catch (e) {
-        drillQueries = [`${initialQuery} statistics`, `${initialQuery} criticism`, `${initialQuery} latest news`];
-    }
-    if (drillQueries.length === 0) {
-        drillQueries = [`${initialQuery} statistics`, `${initialQuery} criticism`, `${initialQuery} latest news`];
+        if ((e as any)?.name === 'AbortError') throw e;
+        const message = toSafeErrorMessage(e);
+        errors.push(message);
+        logCallback(`FOLLOW-UP PLANNING FAILED: ${message}. Level 2 drill-down not run for this agent.`);
     }
 
     // Step 3: Execute Parallel Drill-Downs
-    logCallback(`Level 2 Drill-Down: Executing ${drillQueries.length} verification searches...`);
-    const level2Results = await Promise.all(
-        drillQueries.map(q => singleSearch(q, `Verifying claims for ${focus}`, logCallback, { signal: options?.signal }))
-    );
+    let level2Results: SearchResult[] = [];
+    if (drillQueries.length > 0) {
+      logCallback(`Level 2 Drill-Down: Executing ${drillQueries.length} verification searches...`);
+      level2Results = await Promise.all(
+          drillQueries.map(q => singleSearch(q, `Verifying claims for ${focus}.${questionLine}`, logCallback, { signal: options?.signal }))
+      );
+    }
+    level2Results.forEach((r) => { if (r.error) errors.push(r.error); });
 
     // Step 4: Synthesize Findings
     const allSources = [...level1.sources, ...level2Results.flatMap(r => r.sources)];
@@ -675,14 +683,17 @@ export const performDeepResearch = async (
         ${level1.text}
         
         LEVEL 2 FINDINGS (Deep Dive / Verification):
-        ${level2Results.map((r, i) => `Query: ${drillQueries[i]}\nResult: ${r.text}`).join("\n---\n")}
+        ${level2Results.map((r, i) => `Query: ${drillQueries[i]}\nResult: ${r.error ? `[search failed: ${r.error}]` : r.text}`).join("\n---\n")}
     `;
     
     logCallback(`Research Complete. Indexed ${uniqueSources.length} unique sources.`);
 
     return {
         text: combinedText,
-        sources: uniqueSources
+        sources: uniqueSources,
+        errors,
+        failedSearches: level2Results.filter(r => r.error).length,
+        totalSearches: 1 + level2Results.length
     };
 };
 

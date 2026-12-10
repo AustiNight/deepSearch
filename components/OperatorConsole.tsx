@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import type { OperatorExplainabilityEvent, OperatorPhaseCard, OperatorSnapshot, OperatorTuning, SourceLearningStats } from "../types";
 import { RunSnapshotBar } from "./RunSnapshotBar";
 import { SourceSteeringTable } from "./SourceSteeringTable";
+import { RunCostPanel } from "./RunCostPanel";
 
 type Props = {
   snapshot: OperatorSnapshot;
@@ -101,6 +102,7 @@ export const OperatorConsole: React.FC<Props> = ({
   return (
     <div className="h-full min-h-0 flex flex-col gap-2 overflow-y-auto pr-1">
       <RunSnapshotBar snapshot={snapshot} />
+      <RunCostPanel />
 
       <div className="border border-gray-800 rounded bg-black/40 p-2 flex flex-col h-[15rem] lg:h-[21rem] min-h-[15rem] lg:min-h-[21rem] overflow-hidden">
         <div className="text-[11px] font-mono text-gray-400 mb-2">PHASE CARDS</div>

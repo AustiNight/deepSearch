@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Activity, Brain, Settings, Search, Terminal, RotateCcw, Zap, Database, Trash2, Save } from 'lucide-react';
+import { Activity, Brain, Settings, Search, Terminal, RotateCcw, Zap, Database, Trash2, Save, AlertTriangle, History } from 'lucide-react';
 import { useOverseer } from './hooks/useOverseer';
 import { AgentGraph } from './components/AgentGraph';
 import { LogTerminal } from './components/LogTerminal';
@@ -8,6 +8,9 @@ import { TransparencyPanel } from './components/TransparencyPanel';
 import { OperatorConsole } from './components/OperatorConsole';
 import { AgentStatus, LLMProvider, ModelOverrides, ModelRole, OpenDataAuthConfig, OperatorTuning, RunConfig, SourceLearningStats, UniversalSettingsPayload } from './types';
 import { getOpenAIModelDefaults, loadModelOverrides, saveModelOverrides } from './services/modelOverrides';
+import { resolveProxyBaseUrl } from './services/proxyBaseUrl';
+import { deleteSavedReport, listSavedReports, loadSavedReport, saveReportToHistory, type SavedReportSummary } from './services/reportHistory';
+import { formatUsd } from './services/usageLedger';
 import { fetchAllowlist, updateAllowlist, type AllowlistUpdateResult } from './services/accessAllowlistService';
 import {
   fetchUniversalSettings,
@@ -74,11 +77,16 @@ const ENV_SOCRATA_APP_TOKEN = (process.env.SOCRATA_APP_TOKEN || '').trim();
 const ENV_ARCGIS_API_KEY = (process.env.ARCGIS_API_KEY || '').trim();
 const ENV_GEOCODING_CONTACT_EMAIL = (process.env.GEOCODING_CONTACT_EMAIL || '').trim();
 const ENV_PROVIDER = (ENV_PROVIDER_RAW === 'google' || ENV_PROVIDER_RAW === 'openai') ? ENV_PROVIDER_RAW : '';
-const DEFAULT_PROVIDER: LLMProvider = (ENV_PROVIDER as LLMProvider) || (ENV_OPENAI_KEY && !ENV_GEMINI_KEY ? 'openai' : 'google');
 const ENV_ADMIN_PASSWORD = (process.env.ADMIN_PASSWORD || '').trim();
 const REQUIRES_PASSWORD = ENV_ADMIN_PASSWORD.length > 0;
-const PROXY_BASE_URL = (process.env.PROXY_BASE_URL || '').trim();
+// Same resolution the AI services use: an explicit PROXY_BASE_URL, else this page's own origin.
+// In the browser the services always call the Worker at /api/*, which holds the provider keys,
+// so no key is needed in the browser.
+const PROXY_BASE_URL = resolveProxyBaseUrl();
 const USE_PROXY = PROXY_BASE_URL.length > 0;
+// The Worker holds an OpenAI key (no Gemini key is configured there), so proxy mode defaults to OpenAI.
+const DEFAULT_PROVIDER: LLMProvider = (ENV_PROVIDER as LLMProvider)
+  || (USE_PROXY ? 'openai' : (ENV_OPENAI_KEY && !ENV_GEMINI_KEY ? 'openai' : 'google'));
 const parseEnvNumber = (value: string | undefined, fallback: number) => {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
@@ -1046,6 +1054,8 @@ const App: React.FC = () => {
     isRunning,
     startResearch,
     resetRun,
+    showSavedReport,
+    runError,
     skills,
     operatorSnapshot,
     operatorPhaseCards,
@@ -1124,13 +1134,18 @@ const App: React.FC = () => {
     return false;
   };
 
-  const doStart = () => {
-    if (!topic.trim()) return;
-    if (!effectiveKey && !USE_PROXY && !isSystemTestTopic(topic)) {
+  const doStart = (topicOverride?: string) => {
+    const runTopic = (typeof topicOverride === 'string' ? topicOverride : topic).trim();
+    if (!runTopic) {
+      setInputHint('Type a question or topic first.');
+      return;
+    }
+    setInputHint('');
+    if (!effectiveKey && !USE_PROXY && !isSystemTestTopic(runTopic)) {
         openSettings();
         return;
     }
-    startResearch(topic, provider, effectiveKey, {
+    startResearch(runTopic, provider, effectiveKey, {
       ...runConfig,
       modelOverrides,
       operatorTuning: operatorTuningSettings,
@@ -1176,6 +1191,59 @@ const App: React.FC = () => {
   const handleNewSearch = () => {
     resetRun('user_reset');
     setTopic('');
+    setInputHint('');
+  };
+
+  const handleRetry = () => {
+    if (!runError) return;
+    setTopic(runError.topic);
+    doStart(runError.topic);
+  };
+
+  // --- Report history (this browser, IndexedDB; no count cap) ---
+  const [savedReports, setSavedReports] = useState<SavedReportSummary[]>([]);
+  const [historyError, setHistoryError] = useState('');
+  const [inputHint, setInputHint] = useState('');
+  const refreshHistory = async () => {
+    try {
+      setSavedReports(await listSavedReports());
+    } catch (error) {
+      setHistoryError(error instanceof Error ? error.message : String(error));
+    }
+  };
+  useEffect(() => { refreshHistory(); }, []);
+  const savedCompletedAtRef = React.useRef<number | null>(null);
+  useEffect(() => {
+    if (!report || report.savedId || !report.completedAt) return;
+    if (savedCompletedAtRef.current === report.completedAt) return;
+    savedCompletedAtRef.current = report.completedAt;
+    let cancelled = false;
+    saveReportToHistory(report)
+      .then(() => { if (!cancelled) { setHistoryError(''); refreshHistory(); } })
+      .catch((error) => { if (!cancelled) setHistoryError(error instanceof Error ? error.message : String(error)); });
+    return () => { cancelled = true; };
+  }, [report]);
+  const openSavedReport = async (id: string) => {
+    try {
+      const saved = await loadSavedReport(id);
+      if (!saved) {
+        setHistoryError('That saved report could not be found. It may have been deleted in another tab.');
+        refreshHistory();
+        return;
+      }
+      setHistoryError('');
+      showSavedReport(saved);
+    } catch (error) {
+      setHistoryError(error instanceof Error ? error.message : String(error));
+    }
+  };
+  const removeSavedReport = async (id: string) => {
+    try {
+      await deleteSavedReport(id);
+      refreshHistory();
+    } catch (error) {
+      setHistoryError(error instanceof Error ? error.message : String(error));
+    }
   };
 
   const handleOperatorTuningChange = (next: Partial<OperatorTuning>, options?: { disruptive?: boolean }) => {
@@ -1318,7 +1386,7 @@ const App: React.FC = () => {
                 />
                 <p className="text-[10px] text-gray-500 mt-1">
                   {USE_PROXY
-                    ? <>Ignored in proxy mode. Configure `GEMINI_API_KEY` on the Worker secret instead.</>
+                    ? <>Not needed here: AI calls go through the DeepSearch server, which holds the keys. (The server currently has an OpenAI key; Gemini runs need `GEMINI_API_KEY` set on the Worker.)</>
                     : <>Leave blank to use `.env.local`. Get a free key at <a href="https://aistudio.google.com/" target="_blank" className="underline hover:text-cyber-green">Google AI Studio</a>.</>}
                 </p>
               </div>
@@ -1335,7 +1403,7 @@ const App: React.FC = () => {
                 />
                 <p className="text-[10px] text-gray-500 mt-1">
                   {USE_PROXY
-                    ? <>Ignored in proxy mode. Configure `OPENAI_API_KEY` on the Worker secret instead.</>
+                    ? <>Not needed here: AI calls go through the DeepSearch server, which holds the OpenAI key.</>
                     : <>Leave blank to use `.env.local`. Ensure your OpenAI key has access to the selected model.</>}
                 </p>
               </div>
@@ -2005,7 +2073,7 @@ const App: React.FC = () => {
               )}
               {USE_PROXY && (
                 <p className="text-[10px] text-gray-500 font-mono">
-                  Proxy enabled: this client always calls `/api/*`; provider keys are read from Worker secrets.
+                  No API key needed: this app sends AI calls through the DeepSearch server, which holds the provider keys.
                 </p>
               )}
             </div>
@@ -2047,48 +2115,121 @@ const App: React.FC = () => {
 
       {/* Main Content */}
       <main className="flex-1 p-3 sm:p-6 max-w-7xl mx-auto w-full flex flex-col gap-4 sm:gap-6 relative">
+        {runError && (
+          <div
+            role="alert"
+            data-testid="run-error-banner"
+            className={`rounded-lg border p-3 sm:p-4 flex flex-col sm:flex-row sm:items-start gap-3 ${runError.fatal ? 'border-red-500/60 bg-red-500/10 text-red-100' : 'border-yellow-500/60 bg-yellow-500/10 text-yellow-100'}`}
+          >
+            <AlertTriangle className={`w-5 h-5 shrink-0 ${runError.fatal ? 'text-red-400' : 'text-yellow-400'}`} />
+            <div className="flex-1 min-w-0 text-sm">
+              <div className="font-semibold">
+                {runError.fatal ? `Research stopped: ${runError.stage}` : 'Some AI/search calls failed'}
+                {runError.kind === 'network' && ' (network error)'}
+                {runError.kind === 'auth' && ' (sign-in / authorization error)'}
+                {runError.kind === 'rate_limit' && ' (provider rate limit or quota)'}
+                {runError.kind === 'config' && ' (server configuration)'}
+                {runError.kind === 'server' && ' (server error)'}
+              </div>
+              <div className="mt-1 break-words font-mono text-xs opacity-90">{runError.message}</div>
+            </div>
+            <button
+              type="button"
+              onClick={handleRetry}
+              data-testid="retry-run"
+              disabled={isRunning}
+              className="shrink-0 px-4 py-2 rounded border border-current font-mono text-xs uppercase tracking-widest hover:bg-white/10 disabled:opacity-50"
+            >
+              Retry
+            </button>
+          </div>
+        )}
         
         {/* Input Phase */}
         {!isRunning && !report && (
           <div className="flex-1 flex flex-col items-center justify-center text-center animate-in fade-in slide-in-from-bottom-4 duration-700">
             <div className="max-w-2xl w-full space-y-8">
               <div>
-                <h2 className="text-4xl font-bold mb-4 bg-gradient-to-r from-white to-gray-500 bg-clip-text text-transparent">
-                  Initiate Research Protocol
+                <h2 className="text-3xl sm:text-4xl font-bold mb-4 bg-gradient-to-r from-white to-gray-500 bg-clip-text text-transparent">
+                  What do you want to research?
                 </h2>
                 <p className="text-gray-400">
-                  The Overseer will orchestrate agents to exhaustively research your topic, testing hypotheses and finding gaps in public knowledge.
+                  Ask a question or name a topic, person, product, company or address. A team of AI research agents searches the web, cross-checks sources and writes a cited report. A run takes a few minutes; its cost is shown live.
                 </p>
               </div>
 
               <div className="relative group">
                 <div className="absolute -inset-0.5 bg-gradient-to-r from-cyber-green to-cyber-blue rounded-lg blur opacity-20 group-hover:opacity-40 transition duration-1000"></div>
-                <div className="relative flex bg-black rounded-lg p-2 border border-gray-800 items-center">
-                  <Search className="ml-3 text-gray-500 w-5 h-5" />
+                <div className="relative flex bg-black rounded-lg p-2 border border-gray-800 items-center min-w-0">
+                  <Search className="ml-1 sm:ml-3 text-gray-500 w-5 h-5 shrink-0" />
                   <input
                     type="text"
                     value={topic}
-                    onChange={(e) => setTopic(e.target.value)}
+                    onChange={(e) => { setTopic(e.target.value); if (inputHint) setInputHint(''); }}
                     onKeyDown={(e) => e.key === 'Enter' && handleStart()}
-                    placeholder="Enter research vector (e.g., 'Solid State Battery breakthroughs')"
+                    placeholder="e.g. How do solid-state batteries work?"
                     data-testid="search-input"
-                    className="flex-1 bg-transparent border-none outline-none text-white px-4 py-3 placeholder-gray-700 font-mono"
+                    className="flex-1 min-w-0 bg-transparent border-none outline-none text-white px-2 sm:px-4 py-3 placeholder-gray-700 font-mono"
                     autoFocus
                   />
                   <button 
                     onClick={handleStart}
                     data-testid="start-search"
-                    className="bg-gray-900 hover:bg-cyber-green hover:text-black text-white px-6 py-2 rounded-md transition-all font-mono text-sm border border-gray-700 hover:border-cyber-green"
+                    className="shrink-0 bg-gray-900 hover:bg-cyber-green hover:text-black text-white px-3 sm:px-6 py-2 rounded-md transition-all font-mono text-sm border border-gray-700 hover:border-cyber-green"
                   >
-                    INITIALIZE
+                    RESEARCH
                   </button>
                 </div>
               </div>
+              {inputHint && (
+                <p className="text-sm text-yellow-400 font-mono -mt-4" role="alert" data-testid="input-hint">{inputHint}</p>
+              )}
 
-              <div className="flex gap-4 justify-center text-xs text-gray-600 font-mono">
+              <div className="flex flex-wrap gap-x-4 gap-y-1 justify-center text-xs text-gray-600 font-mono">
                  <span className="flex items-center gap-1"><Activity className="w-3 h-3" /> LIVE WEB SEARCH</span>
-                 <span className="flex items-center gap-1"><Brain className="w-3 h-3" /> REASONING MODEL</span>
+                 <span className="flex items-center gap-1"><Brain className="w-3 h-3" /> CITED SOURCES</span>
                  <span className="flex items-center gap-1"><Terminal className="w-3 h-3" /> FULL TRANSPARENCY</span>
+              </div>
+
+              <div className="text-left border border-gray-800 rounded-lg bg-black/40 p-3" data-testid="report-history">
+                <div className="flex items-center gap-2 text-xs font-mono text-gray-400 mb-2">
+                  <History className="w-4 h-4" /> RECENT REPORTS (saved in this browser)
+                </div>
+                {historyError && (
+                  <p className="text-xs text-red-400 font-mono mb-2" role="alert">{historyError}</p>
+                )}
+                {savedReports.length === 0 ? (
+                  <p className="text-xs text-gray-600 font-mono">No saved reports yet. Finished reports are kept here automatically.</p>
+                ) : (
+                  <ul className="space-y-1 max-h-72 overflow-y-auto pr-1">
+                    {savedReports.map((entry) => (
+                      <li key={entry.id} className="flex items-center gap-2 border border-gray-800 rounded px-2 py-1.5 hover:border-gray-600">
+                        <button
+                          type="button"
+                          onClick={() => openSavedReport(entry.id)}
+                          className="flex-1 min-w-0 text-left"
+                          title="Open this report"
+                        >
+                          <div className="text-sm text-gray-200 truncate">{entry.title}</div>
+                          <div className="text-[10px] font-mono text-gray-500 truncate">
+                            {new Date(entry.completedAt).toLocaleString()}
+                            {entry.costUsd !== null ? ` · ${formatUsd(entry.costUsd)}` : ''}
+                            {entry.query && entry.query !== entry.title ? ` · ${entry.query}` : ''}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => removeSavedReport(entry.id)}
+                          className="shrink-0 p-1 text-gray-600 hover:text-red-400"
+                          title="Delete this saved report"
+                          aria-label={`Delete saved report ${entry.title}`}
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             </div>
           </div>
@@ -2098,15 +2239,15 @@ const App: React.FC = () => {
         {(isRunning || (agents.length > 0 && !report)) && (
           <div className="flex flex-col gap-3 min-h-[calc(100vh-150px)] sm:min-h-[calc(100vh-140px)]">
             <div
-              className={`min-h-[22rem] overflow-hidden ${
+              className={`lg:min-h-[22rem] lg:overflow-hidden ${
                 showOperatorConsole
-                  ? 'h-[42vh] sm:h-[45vh] lg:h-[48vh]'
-                  : 'h-[38rem] max-h-[38rem] sm:h-[40rem] sm:max-h-[40rem]'
+                  ? 'lg:h-[48vh]'
+                  : 'lg:h-[40rem] lg:max-h-[40rem]'
               }`}
             >
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-6 h-full min-h-0">
-                {/* Left: Agent Graph */}
-                <div className="lg:col-span-2 bg-black/50 border border-gray-800 rounded-lg overflow-hidden flex flex-col min-h-0">
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-6 lg:h-full min-h-0">
+                {/* Left: Agent Graph (own height on phones so it never collapses) */}
+                <div className="lg:col-span-2 h-[30rem] lg:h-auto bg-black/50 border border-gray-800 rounded-lg overflow-hidden flex flex-col min-h-0">
                   <div className="px-3 sm:px-4 pt-3 sm:pt-4 pb-2 border-b border-gray-900 flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
                     <h3 className="text-xs sm:text-sm font-mono text-gray-400 flex items-center gap-2">
                       <Activity className="w-4 h-4 text-cyber-blue" />
@@ -2141,11 +2282,11 @@ const App: React.FC = () => {
                     </div>
                   </div>
                   <div className="flex-1 min-h-0 flex flex-col lg:flex-row">
-                    <div className="px-3 sm:px-4 py-2 sm:py-3 border-b border-gray-900 lg:border-b-0 lg:border-r flex flex-wrap lg:flex-col gap-2 lg:w-40 lg:shrink-0">
+                    <div className="px-3 sm:px-4 py-2 sm:py-3 border-b border-gray-900 lg:border-b-0 lg:border-r flex flex-nowrap lg:flex-col gap-1.5 lg:gap-2 lg:w-40 shrink-0">
                       {graphStatusChips.map(chip => (
                         <div
                           key={chip.key}
-                          className={`w-full min-w-[92px] px-2 py-1.5 rounded border text-[10px] font-mono uppercase tracking-wide ${chip.className}`}
+                          className={`flex-1 min-w-0 lg:w-full lg:flex-none px-1.5 lg:px-2 py-1 lg:py-1.5 rounded border text-[9px] lg:text-[10px] font-mono uppercase tracking-wide ${chip.className}`}
                         >
                           <div className="opacity-75">{chip.label}</div>
                           <div className="text-sm leading-tight font-bold">{chip.value}</div>
@@ -2165,7 +2306,7 @@ const App: React.FC = () => {
                 </div>
 
                 {/* Right: Logs + Guardrail Debug */}
-                <div className="lg:col-span-1 h-full min-h-0 flex flex-col gap-3 overflow-hidden">
+                <div className="lg:col-span-1 h-[22rem] lg:h-full min-h-0 flex flex-col gap-3 overflow-hidden">
                   <div className="flex-1 min-h-0 overflow-hidden">
                     <LogTerminal logs={logs} />
                   </div>
