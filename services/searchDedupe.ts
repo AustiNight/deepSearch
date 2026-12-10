@@ -40,7 +40,45 @@ export const NEAR_DUPLICATE_SIMILARITY = 0.85;
 /** For long queries (8+ content words each) a slightly lower overlap still means the same search. */
 export const LONG_QUERY_SIMILARITY = 0.7;
 
-type Entry<T> = { normalized: string; site: string; tokens: Set<string>; value: Promise<T>; query: string };
+// Entity-level repeat detection. Local-business style runs re-check the same business many times with
+// different wording ("Mustang Service Center Dallas phone" / "Mustang Service Center hours phone number").
+// Two searches count as the same check when they name the same entity (same capitalised name words) and the
+// earlier search already asked for every fact the later one asks for (phone, hours, address, reviews, ...).
+const FACET_WORDS: Record<string, string> = {
+  phone: 'phone', telephone: 'phone', number: 'phone', contact: 'phone', call: 'phone',
+  hours: 'hours', opening: 'hours', open: 'hours', closing: 'hours', schedule: 'hours',
+  address: 'address', location: 'address', directions: 'address',
+  website: 'website', email: 'website',
+  reviews: 'reviews', review: 'reviews', rating: 'reviews', ratings: 'reviews', reputation: 'reviews',
+  price: 'price', prices: 'price', pricing: 'price', cost: 'price', rates: 'price',
+};
+
+const extractFacets = (normalized: string) => {
+  const out = new Set<string>();
+  for (const w of normalized.replace(/\bsite:[^\s]+/g, ' ').split(/[^a-z0-9]+/)) {
+    if (FACET_WORDS[w]) out.add(FACET_WORDS[w]);
+  }
+  return out;
+};
+
+// Capitalised words in the original query (the entity name plus place names), minus facet words.
+const extractEntity = (query: string) => {
+  const out = new Set<string>();
+  for (const w of (query || '').replace(/\bsite:[^\s]+/gi, ' ').split(/[^A-Za-z0-9&']+/)) {
+    if (w.length < 2 || !/^[A-Z0-9]/.test(w)) continue;
+    const lower = w.toLowerCase();
+    if (STOPWORDS.has(lower) || FACET_WORDS[lower]) continue;
+    out.add(lower);
+  }
+  return out;
+};
+
+export const ENTITY_SIMILARITY = 0.8;
+
+type Entry<T> = {
+  normalized: string; site: string; tokens: Set<string>; value: Promise<T>; query: string;
+  entity: Set<string>; facets: Set<string>;
+};
 
 export class SearchDedupe<T> {
   private entries: Entry<T>[] = [];
@@ -68,13 +106,25 @@ export class SearchDedupe<T> {
         return { query: entry.query, value: entry.value, exact: false };
       }
     }
+    // Same entity, same fact(s) already searched for.
+    const entity = extractEntity(query);
+    const facets = extractFacets(normalized);
+    if (entity.size >= 2 && facets.size > 0) {
+      for (const entry of this.entries) {
+        if (entry.site !== site || entry.entity.size < 2) continue;
+        if (jaccard(entity, entry.entity) < ENTITY_SIMILARITY) continue;
+        let covered = true;
+        facets.forEach((f) => { if (!entry.facets.has(f)) covered = false; });
+        if (covered) return { query: entry.query, value: entry.value, exact: false };
+      }
+    }
     return null;
   }
 
   remember(query: string, value: Promise<T>) {
     const normalized = normalizeSearchQuery(query);
     if (!normalized) return;
-    this.entries.push({ normalized, site: siteOperators(normalized), tokens: tokenSet(normalized), value, query });
+    this.entries.push({ normalized, site: siteOperators(normalized), tokens: tokenSet(normalized), value, query, entity: extractEntity(query), facets: extractFacets(normalized) });
   }
 
   forget(value: Promise<T>) {

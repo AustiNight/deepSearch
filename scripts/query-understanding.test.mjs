@@ -51,6 +51,13 @@ assert.equal(dedupe.find('"James Webb" launch date')?.exact, true);
 assert.equal(dedupe.find("site:nasa.gov james webb launch date"), null); // different site operator
 assert.equal(dedupe.find("James Webb mirror segments"), null);
 dedupe.remember("NASA JWST $8.8 billion development cost $9.66 billion lifecycle cost what is included", p1);
+const ed = new SearchDedupe();
+ed.remember("Mustang Service Center Dallas TX phone number hours", p1);
+assert.ok(ed.find("Mustang Service Center Dallas hours"));
+assert.ok(ed.find("Mustang Service Center Dallas TX phone"));
+assert.equal(ed.find("Mustang Service Center Dallas TX reviews"), null); // new fact
+assert.equal(ed.find("TLC Auto Dallas TX phone"), null); // different entity
+assert.equal(ed.find("site:yelp.com Mustang Service Center Dallas phone"), null);
 assert.ok(dedupe.find("NASA JWST $8.8 billion development cost $9.66 billion lifecycle cost what costs included"));
 dedupe.reset();
 assert.equal(dedupe.find('"James Webb" launch date'), null);

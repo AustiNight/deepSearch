@@ -507,8 +507,8 @@ const singleSearch = async (
       recordDuplicateSearchReused();
       logCallback?.(
         earlier.exact
-          ? `Duplicate search skipped; reusing results already fetched this run for "${earlier.query}".`
-          : `Near-duplicate of "${earlier.query}"; reusing its results instead of searching again.`
+          ? `REUSED: duplicate search skipped; using results already fetched this run for "${earlier.query}".`
+          : `REUSED: "${query}" repeats "${earlier.query}" (same search or same entity and facts); using its results instead of searching again.`
       );
       return reused;
     }
