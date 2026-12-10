@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "postbuild": "node scripts/copy-public-dotfiles.mjs",
+    "postbuild": "node scripts/copy-public-dotfiles.mjs && node scripts/copy-pdfjs-assets.mjs",
     "preview": "vite preview",
     "vertical-logic:generate": "node scripts/vertical-logic-table.mjs",
     "vertical-logic:check": "node scripts/vertical-logic-table.mjs --check",
@@ -39,13 +39,15 @@
     "test:transparency-map": "node scripts/transparency-map-updates.test.mjs",
     "test:query-understanding": "node --loader ./scripts/ts-loader.mjs scripts/query-understanding.test.mjs",
     "test:claim-ledger": "node --loader ./scripts/ts-loader.mjs scripts/claim-ledger.test.mjs",
-    "test": "npm run test:sources && npm run test:settings && npm run test:person-discovery && npm run test:individual-source-coverage && npm run test:openai-schema && npm run test:address-quality && npm run test:address-evidence && npm run test:address-report && npm run test:dallas-enforcement && npm run test:failure-modes && npm run test:open-data && npm run test:open-data-cross-city && npm run test:storage-policy && npm run test:same-origin && npm run test:redaction && npm run test:rag && npm run test:routing && npm run test:ui && npm run test:guardrails && npm run test:secrets && npm run test:kv-policy && npm run test:pages && npm run test:transparency-map && npm run test:query-understanding",
+    "test:pdf-text": "node --loader ./scripts/ts-loader.mjs scripts/pdf-text.test.mjs",
+    "test": "npm run test:sources && npm run test:settings && npm run test:person-discovery && npm run test:individual-source-coverage && npm run test:openai-schema && npm run test:address-quality && npm run test:address-evidence && npm run test:address-report && npm run test:dallas-enforcement && npm run test:failure-modes && npm run test:open-data && npm run test:open-data-cross-city && npm run test:storage-policy && npm run test:same-origin && npm run test:redaction && npm run test:rag && npm run test:routing && npm run test:ui && npm run test:guardrails && npm run test:secrets && npm run test:kv-policy && npm run test:pages && npm run test:transparency-map && npm run test:query-understanding && npm run test:claim-ledger && npm run test:pdf-text",
     "hooks:install": "node scripts/install-git-hooks.mjs"
   },
   "dependencies": {
     "@google/genai": "^1.41.0",
     "framer-motion": "^12.34.0",
     "lucide-react": "^0.563.0",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
     "react-markdown": "^10.1.0"

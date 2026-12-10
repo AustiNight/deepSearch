@@ -5,7 +5,9 @@
 // Claims about the same entity and attribute with different values from different sources are
 // marked "disputed"; the report must show both sources.
 
-import { fetchTextWithRetry } from "./openDataHttp";
+import { fetchBytesWithRetry } from "./openDataHttp";
+import { extractPdfText, isPdfBytes, type PdfLine, type PdfReadResult } from "./pdfText";
+import { OPEN_DATA_QUERY_CACHE_MAX_ENTRIES } from "../constants";
 
 export type ClaimStatus = "pending" | "confirmed" | "unconfirmed" | "disputed";
 
@@ -27,6 +29,19 @@ export type Claim = {
   conflictsWith?: string[];
   /** Part of the answer to the user's question (gets a neutral search when the page does not confirm it). */
   answersQuestion?: boolean;
+  /** Confirmed from the text of a PDF (evidence names the PDF page). */
+  confirmedFromPdf?: boolean;
+  /** A problem reading the cited page that applies even when the claim was confirmed ("PDF partly read: ..."). */
+  pageNote?: string;
+};
+
+/** A cited page as the claim check read it. */
+export type PageResult = {
+  ok: boolean;
+  text: string;
+  note?: string;
+  /** set for PDFs: every page's text, lines with page numbers, and any problem reading it */
+  pdf?: PdfReadResult;
 };
 
 export type RawClaim = Partial<Pick<Claim, "entity" | "attribute" | "value" | "sourceUrl" | "sentence" | "pageDate">>;
@@ -100,16 +115,60 @@ const pageHasToken = (page: string, token: string) => {
 export const findConfirmingSentence = (pageText: string, claim: Pick<Claim, "entity" | "attribute" | "value">) => {
   const tokens = valueTokens(claim.value);
   if (tokens.length === 0) return null;
-  const context = valueTokens(`${claim.attribute} ${claim.entity}`).filter((t) => !/^\d/.test(t));
+  const context = contextTokens(claim);
   const sentences = pageText.replace(/(\d),(?=\d{3}\b)/g, "$1").split(/(?<=[.!?])\s+|\s{2,}|\.\s/);
   // a value often sits in the sentence after its label ("Launch date: ... 25 December 2021"), so
   // check each sentence and each pair of neighbouring sentences
   for (let i = 0; i < sentences.length; i += 1) {
     for (const span of [sentences[i], `${sentences[i]} ${sentences[i + 1] || ""}`]) {
-      const normalized = norm(span);
-      if (!tokens.every((t) => pageHasToken(normalized, t))) continue;
-      if (context.length > 0 && !context.some((t) => normalized.includes(t))) continue;
-      return span.trim();
+      if (spanStates(span, tokens, context)) return span.trim();
+    }
+  }
+  return null;
+};
+
+const contextTokens = (claim: Pick<Claim, "entity" | "attribute">) => valueTokens(`${claim.attribute} ${claim.entity}`).filter((t) => !/^\d/.test(t));
+
+/** A span states the value: every value token (units may come from the table caption) and one context word. */
+const spanStates = (span: string, tokens: string[], context: string[], captionUnits: Set<string> = new Set()) => {
+  const normalized = norm(span.replace(/(\d),(?=\d{3}\b)/g, "$1"));
+  // caption units can stand in for a unit word, never for the whole value
+  if (captionUnits.size > 0 && !tokens.some((t) => !captionUnits.has(t) && pageHasToken(normalized, t))) return false;
+  if (!tokens.every((t) => pageHasToken(normalized, t) || captionUnits.has(t))) return false;
+  if (context.length > 0 && !context.some((t) => normalized.includes(t))) return false;
+  return true;
+};
+
+/** Units a page declares for its tables, e.g. "(dollars in millions)" -> million. */
+const captionUnitsOf = (pageText: string) => {
+  const units = new Set<string>();
+  const re = /\bin (thousands|millions|billions|trillions)\b/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(pageText))) units.add(match[1].toLowerCase().replace(/s$/, ""));
+  return units;
+};
+
+/**
+ * PDF version: lines keep their layout (a table row is one line), so the claim is looked for in each
+ * line and in runs of up to 3 neighbouring lines (a label and its value, or a sentence that wraps).
+ * Table rows may take their unit from the page's caption ("dollars in millions").
+ * Returns the matching text and its page number, or null.
+ */
+export const findConfirmingLines = (lines: PdfLine[], claim: Pick<Claim, "entity" | "attribute" | "value">) => {
+  const tokens = valueTokens(claim.value);
+  if (tokens.length === 0) return null;
+  const context = contextTokens(claim);
+  const unitsByPage = new Map<number, Set<string>>();
+  const unitsFor = (page: number) => {
+    if (!unitsByPage.has(page)) unitsByPage.set(page, captionUnitsOf(lines.filter((l) => l.page === page).map((l) => l.text).join("\n")));
+    return unitsByPage.get(page)!;
+  };
+  for (const size of [1, 2, 3]) {
+    for (let i = 0; i + size <= lines.length; i += 1) {
+      const window = lines.slice(i, i + size);
+      const span = window.map((l) => l.text).join(" ");
+      const units = size === 1 ? unitsFor(window[0].page) : new Set<string>();
+      if (spanStates(span, tokens, context, units)) return { text: span.trim(), page: window[0].page };
     }
   }
   return null;
@@ -133,10 +192,11 @@ export class ClaimLedger {
   private references: ReferenceRecord[] = [];
   private claims = new Map<string, Claim>();
   private byKey = new Map<string, string[]>();
-  private pages = new Map<string, Promise<{ ok: boolean; text: string; note?: string }>>();
+  private pages = new Map<string, Promise<PageResult>>();
+  private pdfs = new Map<string, PdfReadResult>();
   private neutralSearches = new Map<string, Promise<unknown>>();
   private counter = 0;
-  readonly stats = { pagesFetched: 0, pagesFailed: 0, confirmed: 0, unconfirmed: 0, neutralSearches: 0, neutralSearchesReused: 0, settledByReference: 0 };
+  readonly stats = { pagesFetched: 0, pagesFailed: 0, confirmed: 0, unconfirmed: 0, neutralSearches: 0, neutralSearchesReused: 0, settledByReference: 0, pdfsRead: 0, pdfsPartlyRead: 0, pdfsUnreadable: 0, pdfPagesRead: 0, confirmedFromPdf: 0 };
 
   addReferenceRecords(records: ReferenceRecord[]) {
     this.references.push(...records);
@@ -162,7 +222,12 @@ export class ClaimLedger {
     return { record, field, listed, agrees };
   }
 
-  constructor(private readonly fetchPage: (url: string) => Promise<{ ok: boolean; text: string; note?: string }> = defaultFetchPage) {}
+  constructor(private readonly fetchPage: (url: string) => Promise<PageResult> = defaultFetchPage) {}
+
+  /** Every PDF the claim check opened this run, with how it went (status "read" means every page). */
+  pdfReports(): Array<{ url: string; status: PdfReadResult["status"]; pageCount: number; pagesRead: number; note: string }> {
+    return Array.from(this.pdfs.entries()).map(([url, pdf]) => ({ url, status: pdf.status, pageCount: pdf.pageCount, pagesRead: pdf.pagesRead, note: pdf.note }));
+  }
 
   /** The ledger entry for a raw claim (same entity, attribute, value and source). */
   find(raw: RawClaim): Claim | undefined {
@@ -218,6 +283,13 @@ export class ClaimLedger {
       this.pages.set(url, this.fetchPage(url).then((result) => {
         if (result.ok) this.stats.pagesFetched += 1;
         else this.stats.pagesFailed += 1;
+        if (result.pdf) {
+          this.pdfs.set(url, result.pdf);
+          this.stats.pdfPagesRead += result.pdf.pagesRead;
+          if (result.pdf.status === "read") this.stats.pdfsRead += 1;
+          else if (result.pdf.status === "partial") this.stats.pdfsPartlyRead += 1;
+          else this.stats.pdfsUnreadable += 1;
+        }
         return result;
       }));
     }
@@ -253,6 +325,26 @@ export class ClaimLedger {
       claim.status = "unconfirmed";
       claim.checkNote = `cited page could not be read (${page.note || "fetch failed"})`;
       this.stats.unconfirmed += 1;
+      return claim;
+    }
+    // a page that was only partly read says so on every claim checked against it
+    if (page.note) claim.pageNote = page.note;
+    if (page.pdf) {
+      const pdf = page.pdf;
+      const hit = findConfirmingLines(pdf.lines, claim);
+      if (hit) {
+        claim.status = "confirmed";
+        claim.evidence = `${hit.text} (PDF page ${hit.page} of ${pdf.pageCount})`;
+        claim.confirmedFromPdf = true;
+        this.stats.confirmed += 1;
+        this.stats.confirmedFromPdf += 1;
+      } else {
+        claim.status = "unconfirmed";
+        claim.checkNote = pdf.status === "partial"
+          ? `the cited PDF does not state this value in the ${pdf.pagesRead} of ${pdf.pageCount} pages that could be read`
+          : `the cited PDF does not state this value (all ${pdf.pageCount} pages read)`;
+        this.stats.unconfirmed += 1;
+      }
       return claim;
     }
     const sentence = findConfirmingSentence(page.text, claim);
@@ -349,13 +441,14 @@ export class ClaimLedger {
   summaryForReport(): string {
     const all = this.all();
     if (all.length === 0) return "";
-    const line = (c: Claim) => `- ${c.entity} | ${c.attribute} | ${c.value} | source ${c.sourceUrl || "none"}${c.pageDate ? ` (dated ${c.pageDate})` : ""}${c.evidence ? ` | page says: "${c.evidence}"` : ""}${c.checkNote ? ` | ${c.checkNote}` : ""}`;
+    const line = (c: Claim) => `- ${c.entity} | ${c.attribute} | ${c.value} | source ${c.sourceUrl || "none"}${c.pageDate ? ` (dated ${c.pageDate})` : ""}${c.evidence ? ` | page says: "${c.evidence}"` : ""}${c.checkNote ? ` | ${c.checkNote}` : ""}${c.pageNote ? ` | ${c.pageNote}` : ""}`;
     const disputed = this.disputed();
     const disputedIds = new Set(disputed.flat().map((c) => c.id));
     const confirmed = all.filter((c) => c.status === "confirmed" && !disputedIds.has(c.id));
     const unconfirmed = all.filter((c) => c.status !== "confirmed" && !disputedIds.has(c.id));
     const parts = [
-      `CLAIM LEDGER (${all.length} claims; ${confirmed.length} confirmed on the cited page, ${unconfirmed.length} not confirmed, ${disputed.length} disputed groups)`,
+      `CLAIM LEDGER (${all.length} claims; ${confirmed.length} confirmed on the cited page (${all.filter((c) => c.confirmedFromPdf && !disputedIds.has(c.id)).length} of them from PDF text), ${unconfirmed.length} not confirmed, ${disputed.length} disputed groups)`,
+      ...this.pdfReports().filter((p) => p.status !== "read").map((p) => `PDF NOT FULLY READ: ${p.url}: ${p.note}`),
       "CONFIRMED (the cited page states the value):",
       ...(confirmed.length ? confirmed.map(line) : ["- none"]),
       "DISPUTED (sources state different values; show both sources under \"Disputed or Not Confirmed\"):",
@@ -367,18 +460,53 @@ export class ClaimLedger {
   }
 }
 
-const defaultFetchPage = async (url: string) => {
+/** Decide what a fetched page is and read its text: PDFs through pdf.js (every page), HTML/text as before. */
+export const readFetchedPage = async (bytes: Uint8Array, contentType = "", declaredBytes?: number): Promise<PageResult> => {
+  if (isPdfBytes(bytes) || /application\/pdf/i.test(contentType)) {
+    const pdf = await extractPdfText(bytes, { declaredBytes });
+    if (pdf.status === "read" || pdf.status === "partial") {
+      return { ok: true, text: pdf.pages.join("\n\n"), pdf, note: pdf.status === "partial" ? pdf.note : undefined };
+    }
+    return { ok: false, text: "", pdf, note: pdf.note };
+  }
+  const charset = /charset=([^;]+)/i.exec(contentType)?.[1]?.trim().replace(/["']/g, "") || "utf-8";
+  let decoded: string;
   try {
-    const result = await fetchTextWithRetry(url, { retries: 1, cacheTtlMs: 30 * 60 * 1000, headers: { Accept: "text/html,text/plain,application/xhtml+xml,application/json;q=0.9,*/*;q=0.5" } }, { portalType: "claim_check" } as any);
-    if (!result.ok || typeof result.data !== "string") {
+    decoded = new TextDecoder(charset).decode(bytes);
+  } catch {
+    decoded = new TextDecoder("utf-8").decode(bytes);
+  }
+  const text = htmlToText(decoded);
+  if (declaredBytes && declaredBytes > bytes.length) {
+    return text.length < 200
+      ? { ok: false, text, note: `download cut off: ${bytes.length} of ${declaredBytes} bytes arrived` }
+      : { ok: true, text, note: `page partly read: download cut off at ${bytes.length} of ${declaredBytes} bytes` };
+  }
+  if (text.length < 200) return { ok: false, text, note: "page has no readable text (script-only page or block page)" };
+  return { ok: true, text };
+};
+
+// Pages read in the last 30 minutes (extracted text, not raw bytes: a PDF's text is far smaller).
+const PAGE_CACHE_TTL_MS = 30 * 60 * 1000;
+const pageCache = new Map<string, { expiresAt: number; result: PageResult }>();
+
+const defaultFetchPage = async (url: string): Promise<PageResult> => {
+  const cached = pageCache.get(url);
+  if (cached && cached.expiresAt > Date.now()) return cached.result;
+  try {
+    const result = await fetchBytesWithRetry(url, { retries: 1, headers: { Accept: "text/html,text/plain,application/xhtml+xml,application/pdf,application/json;q=0.9,*/*;q=0.5" } }, { portalType: "claim_check" } as any);
+    if (!result.ok || !(result.data instanceof Uint8Array)) {
       return { ok: false, text: "", note: (result as any).error || `HTTP ${result.status}` };
     }
-    if (/^%PDF/.test(result.data.slice(0, 8))) {
-      return { ok: false, text: "", note: "PDF (not read as text)" };
+    const declared = Number(result.headers.get("x-upstream-content-length") || 0) || undefined;
+    const page = await readFetchedPage(result.data, result.headers.get("content-type") || "", declared);
+    pageCache.set(url, { expiresAt: Date.now() + PAGE_CACHE_TTL_MS, result: page });
+    while (pageCache.size > OPEN_DATA_QUERY_CACHE_MAX_ENTRIES) {
+      const oldest = pageCache.keys().next().value;
+      if (!oldest) break;
+      pageCache.delete(oldest);
     }
-    const text = htmlToText(result.data);
-    if (text.length < 200) return { ok: false, text, note: "page has no readable text (script-only page or block page)" };
-    return { ok: true, text };
+    return page;
   } catch (error) {
     return { ok: false, text: "", note: error instanceof Error ? error.message : String(error) };
   }

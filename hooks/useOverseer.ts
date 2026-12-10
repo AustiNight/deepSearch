@@ -4200,9 +4200,18 @@ export const useOverseer = () => {
         'PHASE 4: CLAIM LEDGER',
         'claims checked against their cited pages',
         `${claimLedger.all().length} claims: ${claimLedger.stats.confirmed} confirmed on the page, ${claimLedger.stats.unconfirmed} not confirmed, ${claimLedger.disputed().length} disputed groups`,
-        `pages read ${claimLedger.stats.pagesFetched}, unreadable ${claimLedger.stats.pagesFailed}; neutral searches ${claimLedger.stats.neutralSearches} (shared ${claimLedger.stats.neutralSearchesReused} times)`,
+        `pages read ${claimLedger.stats.pagesFetched}, unreadable ${claimLedger.stats.pagesFailed}; PDFs: ${claimLedger.stats.pdfsRead} read in full, ${claimLedger.stats.pdfsPartlyRead} partly read, ${claimLedger.stats.pdfsUnreadable} unreadable, ${claimLedger.stats.pdfPagesRead} PDF pages read, ${claimLedger.stats.confirmedFromPdf} claims confirmed from PDF text; neutral searches ${claimLedger.stats.neutralSearches} (shared ${claimLedger.stats.neutralSearchesReused} times)`,
         claimLedger.disputed().length > 0 ? 'warning' : 'info'
       );
+      claimLedger.pdfReports().filter((pdf) => pdf.status !== 'read').forEach((pdf) => {
+        logOperator(
+          'PHASE 4: CLAIM LEDGER',
+          pdf.status === 'partial' ? 'PDF partly read' : 'PDF could not be read',
+          pdf.note,
+          pdf.url,
+          'warning'
+        );
+      });
       const synthesisFindings = ledgerSummary
         ? [{ source: 'Claim Ledger (run-wide claim check)', content: ledgerSummary, confidence: 1 }, ...findingsRef.current]
         : findingsRef.current;

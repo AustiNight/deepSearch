@@ -76,7 +76,7 @@ const getCorsHeaders = (origin: string | null, env: Env) => {
       ACCESS_JWT_HEADER,
       ACCESS_EMAIL_HEADER,
     ].join(", "),
-    "Access-Control-Expose-Headers": "ETag",
+    "Access-Control-Expose-Headers": "ETag, X-Upstream-Content-Length",
     "Vary": "Origin",
   };
 };
@@ -753,6 +753,13 @@ export default {
       if (lastModified) responseHeaders.set("Last-Modified", lastModified);
       const etag = upstream.headers.get("etag");
       if (etag) responseHeaders.set("ETag", etag);
+      // The size the origin announced (unencoded bodies only), so the browser can tell a download
+      // that was cut off from a complete one (the claim check reports "PDF partly read" loudly).
+      const upstreamLength = upstream.headers.get("content-length");
+      const upstreamEncoding = (upstream.headers.get("content-encoding") || "identity").toLowerCase();
+      if (upstreamLength && upstreamEncoding === "identity") {
+        responseHeaders.set("X-Upstream-Content-Length", upstreamLength);
+      }
 
       return new Response(upstream.body, {
         status: upstream.status,

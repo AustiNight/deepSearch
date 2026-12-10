@@ -684,7 +684,9 @@ export const performDeepResearch = async (
   const unreadable = claims.filter((c) => /could not be read|no cited URL/.test(c.checkNote || '')).length;
   const notStated = claims.filter((c) => /does not state/.test(c.checkNote || '')).length;
   const byListing = claims.filter((c) => ledger.settledByReference(c)).length;
-  logCallback(`Claim check: ${confirmedCount} of ${claims.length} claims confirmed (${byListing} settled by a Google Maps listing); ${notStated} not stated on the cited page; ${unreadable} cited page unreadable or missing; ${toSearch.length} answer the question and go to neutral searches grouped by entity; ${unsettled.length - toSearch.length} background details left as not confirmed.`);
+  const fromPdf = claims.filter((c) => c.confirmedFromPdf).length;
+  Array.from(new Set(claims.map((c) => c.pageNote).filter((n): n is string => Boolean(n)))).forEach((note) => logCallback(`CLAIM CHECK WARNING: ${note}`));
+  logCallback(`Claim check: ${confirmedCount} of ${claims.length} claims confirmed (${byListing} settled by a Google Maps listing, ${fromPdf} from PDF text); ${notStated} not stated on the cited page; ${unreadable} cited page unreadable or missing; ${toSearch.length} answer the question and go to neutral searches grouped by entity; ${unsettled.length - toSearch.length} background details left as not confirmed.`);
   // One neutral search per entity, naming every attribute still unconfirmed for it (never the values).
   // Attributes another agent already searched for the same entity reuse that search.
   const neutral: Array<{ claim: Claim; query: string; reused: boolean; result: SearchResult }> = [];
@@ -708,7 +710,7 @@ export const performDeepResearch = async (
   const allSources = [...level1.sources, ...neutral.flatMap(n => n.result.sources)];
   const uniqueSources = Array.from(new Map(allSources.map((item: any) => [item.uri, item])).values());
 
-  const claimLines = claims.map((c) => `- [${c.status.toUpperCase()}] ${c.entity} | ${c.attribute} | ${c.value} | ${c.sourceUrl || 'no URL'}${c.evidence ? ` | page says: "${c.evidence}"` : ''}${c.checkNote ? ` | ${c.checkNote}` : ''}`);
+  const claimLines = claims.map((c) => `- [${c.status.toUpperCase()}] ${c.entity} | ${c.attribute} | ${c.value} | ${c.sourceUrl || 'no URL'}${c.evidence ? ` | page says: "${c.evidence}"` : ''}${c.checkNote ? ` | ${c.checkNote}` : ''}${c.pageNote ? ` | ${c.pageNote}` : ''}`);
   const combinedText = `
     LEVEL 1 FINDINGS (Broad):
     ${level1.text}

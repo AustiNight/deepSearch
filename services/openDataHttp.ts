@@ -318,3 +318,79 @@ export const fetchTextWithRetry = async (
   }
   return { ok: false, status: 0, data: null, error: "Retry exhausted", headers: new Headers() };
 };
+
+const bytesResponseCache = new Map<string, {
+  expiresAt: number;
+  status: number;
+  headers: [string, string][];
+  data: Uint8Array;
+}>();
+
+/**
+ * Same as fetchTextWithRetry, but returns the raw bytes (PDFs and other binary pages must not be
+ * decoded as text). Used by the claim check, which decides from the bytes whether a page is a PDF.
+ */
+export const fetchBytesWithRetry = async (
+  url: string,
+  options: {
+    headers?: Record<string, string>;
+    signal?: AbortSignal;
+    retries?: number;
+    minDelayMs?: number;
+    cacheTtlMs?: number;
+    cacheKey?: string;
+  } = {},
+  context: PortalRequestContext = {}
+): Promise<FetchResult<Uint8Array>> => {
+  const retries = Math.max(0, Math.floor(options.retries ?? 2));
+  const minDelayMs = Math.max(0, options.minDelayMs ?? 200);
+  const headers = buildHeaders(options.headers);
+  const cacheTtlMs = Math.max(0, Number(options.cacheTtlMs || 0));
+  const cacheKey = cacheTtlMs > 0 ? buildCacheKey(url, headers, options.cacheKey) : "";
+  if (cacheTtlMs > 0 && cacheKey) {
+    const cached = bytesResponseCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return { ok: true, status: cached.status, data: cached.data, headers: toHeaders(cached.headers) };
+    }
+    if (cached) bytesResponseCache.delete(cacheKey);
+  }
+  let attempt = 0;
+
+  while (attempt <= retries) {
+    try {
+      const res = await proxyFetch(url, { headers, signal: options.signal }, context);
+      if (!res.ok) {
+        recordError({ ...context, endpoint: url }, res.status);
+        if (attempt < retries && shouldRetry(res.status)) {
+          const retryAfterMs = parseRetryAfterMs(res.headers);
+          const backoff = retryAfterMs ?? minDelayMs * Math.pow(2, attempt);
+          await new Promise((resolve) => setTimeout(resolve, backoff));
+          attempt += 1;
+          continue;
+        }
+        return { ok: false, status: res.status, data: null, error: `HTTP ${res.status}`, headers: res.headers };
+      }
+      const data = new Uint8Array(await res.arrayBuffer());
+      if (cacheTtlMs > 0 && cacheKey) {
+        bytesResponseCache.set(cacheKey, {
+          expiresAt: Date.now() + cacheTtlMs,
+          status: res.status,
+          headers: cloneHeaders(res.headers),
+          data
+        });
+        evictCache(bytesResponseCache);
+      }
+      return { ok: true, status: res.status, data, headers: res.headers };
+    } catch (err) {
+      recordError({ ...context, endpoint: url }, 0, "network");
+      if (attempt < retries) {
+        const backoff = minDelayMs * Math.pow(2, attempt);
+        await new Promise((resolve) => setTimeout(resolve, backoff));
+        attempt += 1;
+        continue;
+      }
+      return { ok: false, status: 0, data: null, error: "Network error", headers: new Headers() };
+    }
+  }
+  return { ok: false, status: 0, data: null, error: "Retry exhausted", headers: new Headers() };
+};
