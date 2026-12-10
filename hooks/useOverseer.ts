@@ -2940,6 +2940,7 @@ export const useOverseer = () => {
         `Question Type: ${understanding.questionType}${understanding.timeSensitive ? ' (time-sensitive: prefer the newest sources)' : ''}`,
         `Entities: ${entitySummary}`,
         ...(understanding.ambiguityNote ? [`Ambiguity: ${understanding.ambiguityNote}`] : []),
+        `Direct Searches (already planned): ${understanding.searchQueries.join(' | ') || 'none'}`,
         `Selected Verticals: ${selectedVerticals.map(v => `${v.id}:${v.weight.toFixed(2)}`).join(', ') || 'none'}`,
         `Blueprint Fields: ${blueprintSummaryText || 'none'}`,
         `Taxonomy Subtopics: ${taxonomySummaryText || 'none'}`,

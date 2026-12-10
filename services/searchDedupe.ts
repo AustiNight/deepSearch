@@ -37,6 +37,8 @@ const jaccard = (a: Set<string>, b: Set<string>) => {
 
 /** Token-set similarity at or above this counts as "the same search". */
 export const NEAR_DUPLICATE_SIMILARITY = 0.85;
+/** For long queries (8+ content words each) a slightly lower overlap still means the same search. */
+export const LONG_QUERY_SIMILARITY = 0.7;
 
 type Entry<T> = { normalized: string; site: string; tokens: Set<string>; value: Promise<T>; query: string };
 
@@ -59,7 +61,10 @@ export class SearchDedupe<T> {
     for (const entry of this.entries) {
       if (entry.site !== site) continue;
       if (tokens.size < 3 || entry.tokens.size < 3) continue;
-      if (jaccard(tokens, entry.tokens) >= NEAR_DUPLICATE_SIMILARITY) {
+      // Long, specific queries that share most of their words ask for the same facts
+      // (e.g. "... launch December 25 2021 Ariane 5 exact launch time" vs "... official launch record").
+      const threshold = tokens.size >= 8 && entry.tokens.size >= 8 ? LONG_QUERY_SIMILARITY : NEAR_DUPLICATE_SIMILARITY;
+      if (jaccard(tokens, entry.tokens) >= threshold) {
         return { query: entry.query, value: entry.value, exact: false };
       }
     }

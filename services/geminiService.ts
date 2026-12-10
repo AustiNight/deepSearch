@@ -420,7 +420,9 @@ export const generateSectorAnalysis = async (
     ${formatRagHits(sodaRag)}
     
     You are the Research Director. We need a 360-degree view of this topic.
-    Break this topic down into 8-12 DISTINCT SECTORS or DIMENSIONS that require separate investigation.
+    Break this topic down into the DISTINCT SECTORS or DIMENSIONS it genuinely needs, each requiring separate
+    investigation: a narrow factual question usually needs 3-6, a broad topic 8-12. Do not add a sector whose
+    search would repeat one of the "Direct Searches" listed in the context; cover what they miss.
     Examples: "Economic Impact", "Technical Architecture", "Competitor Landscape", "Historical Context", "Future Risks".
     
     If the topic is a specific question, the first sectors must answer each part of the question directly.
