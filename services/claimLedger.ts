@@ -25,6 +25,8 @@ export type Claim = {
   agent?: string;
   /** Claim ids that state a different value for the same entity + attribute. */
   conflictsWith?: string[];
+  /** Part of the answer to the user's question (gets a neutral search when the page does not confirm it). */
+  answersQuestion?: boolean;
 };
 
 export type RawClaim = Partial<Pick<Claim, "entity" | "attribute" | "value" | "sourceUrl" | "sentence" | "pageDate">>;
@@ -143,6 +145,12 @@ export class ClaimLedger {
   }
 
   constructor(private readonly fetchPage: (url: string) => Promise<{ ok: boolean; text: string; note?: string }> = defaultFetchPage) {}
+
+  /** The ledger entry for a raw claim (same entity, attribute, value and source). */
+  find(raw: RawClaim): Claim | undefined {
+    const key = claimKey(String(raw.entity || ""), String(raw.attribute || ""));
+    return (this.byKey.get(key) || []).map((id) => this.claims.get(id)!).find((c) => norm(c.value) === norm(String(raw.value || "")) && c.sourceUrl === String(raw.sourceUrl || "").trim());
+  }
 
   add(raw: RawClaim, agent?: string): Claim | null {
     const entity = String(raw.entity || "").trim();
@@ -264,6 +272,42 @@ export class ClaimLedger {
     const promise = fn(this.neutralQuery(claim));
     this.neutralSearches.set(key, promise);
     return { promise, reused: false };
+  }
+
+  private entitySearches = new Map<string, Array<{ attributes: Set<string>; query: string; promise: Promise<unknown> }>>();
+
+  /**
+   * Neutral search per entity: one query naming the entity and every attribute not yet searched
+   * for it this run. Attributes already covered by an earlier search reuse that search's result.
+   */
+  shareEntitySearch<T>(claims: Claim[], fn: (query: string) => Promise<T>): Array<{ query: string; promise: Promise<T>; reused: boolean }> {
+    if (claims.length === 0) return [];
+    const entityKey = norm(claims[0].entity);
+    const existing = this.entitySearches.get(entityKey) || [];
+    const attrs = Array.from(new Set(claims.map((c) => norm(c.attribute))));
+    const out: Array<{ query: string; promise: Promise<T>; reused: boolean }> = [];
+    const missing: string[] = [];
+    for (const attr of attrs) {
+      const hit = existing.find((e) => e.attributes.has(attr));
+      if (hit) {
+        if (!out.some((o) => o.query === hit.query)) {
+          this.stats.neutralSearchesReused += 1;
+          out.push({ query: hit.query, promise: hit.promise as Promise<T>, reused: true });
+        }
+      } else {
+        missing.push(attr);
+      }
+    }
+    if (missing.length > 0) {
+      const labels = missing.map((attr) => claims.find((c) => norm(c.attribute) === attr)!.attribute);
+      const query = `${claims[0].entity} ${labels.join(", ")}`.replace(/\s+/g, " ").trim();
+      const promise = fn(query);
+      this.stats.neutralSearches += 1;
+      existing.push({ attributes: new Set(missing), query, promise });
+      this.entitySearches.set(entityKey, existing);
+      out.push({ query, promise, reused: false });
+    }
+    return out;
   }
 
   all(): Claim[] {

@@ -2710,7 +2710,7 @@ export const useOverseer = () => {
               'General discovery',
               query,
               (msg) => addLog(agentId, agent.name, msg, 'info'),
-              { modelOverrides, signal }
+              { modelOverrides, signal, claimCheck: false } as any
             );
             if (result.skipped) {
               usedQueries.add(query);

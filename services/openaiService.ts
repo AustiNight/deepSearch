@@ -584,6 +584,8 @@ type DeepResearchModelOptions = {
   researchQuestion?: string;
   /** Run-wide claim ledger shared by every agent (claims, page checks, neutral searches). */
   claimLedger?: ClaimLedger;
+  /** false: return the L1 search only (used when the text only feeds the classifier). */
+  claimCheck?: boolean;
 };
 
 export const performDeepResearch = async (
@@ -620,6 +622,11 @@ export const performDeepResearch = async (
     return { text: "", sources: level1.sources, errors: [], failedSearches: 0, totalSearches: 1 };
   }
 
+  if (options?.claimCheck === false) {
+    logCallback("L1 only: this search feeds the classifier; claims are checked in the research rounds.");
+    return { text: level1.text, sources: level1.sources, errors: [], failedSearches: 0, totalSearches: 1 };
+  }
+
   // Step 2: pull the key claims out of the L1 results (each with its cited URL and sentence).
   logCallback("Extracting claims from L1 results and checking each against its cited page...");
   const claimPrompt = `
@@ -637,7 +644,10 @@ export const performDeepResearch = async (
     - sourceUrl: the URL cited for that sentence (copy it exactly from the inline link; "" if none)
     - sentence: the sentence from the source material that states it
     - pageDate: the source's publication or update date if the material gives one, else ""
-    Return JSON only, with this shape: { "claims": [ { "entity": string, "attribute": string, "value": string, "sourceUrl": string, "sentence": string, "pageDate": string } ] }
+    - answersQuestion: true if the claim is part of the answer to the research question itself
+      (for example the launch date asked for, a shop's phone number or hours when those were asked);
+      false for background and side details
+    Return JSON only, with this shape: { "claims": [ { "entity": string, "attribute": string, "value": string, "sourceUrl": string, "sentence": string, "pageDate": string, "answersQuestion": boolean } ] }
   `;
 
   const errors: string[] = [];
@@ -647,6 +657,11 @@ export const performDeepResearch = async (
     const extracted = await jsonRequest(l2Model, claimPrompt, { signal: options?.signal });
     const rawClaims: RawClaim[] = Array.isArray(extracted?.claims) ? extracted.claims : [];
     claims = rawClaims.map((raw) => ledger.add(raw, agentName)).filter((c): c is Claim => Boolean(c));
+    rawClaims.forEach((raw: any, index) => {
+      const claim = ledger.find(raw);
+      if (claim && raw?.answersQuestion === true) claim.answersQuestion = true;
+      void index;
+    });
     if (claims.length === 0) logCallback("Claim extraction returned no claims; nothing to verify for this agent.");
   } catch (e) {
     if ((e as any)?.name === 'AbortError') throw e;
@@ -659,19 +674,32 @@ export const performDeepResearch = async (
   // only for claims the page could not confirm.
   await Promise.all(claims.map((claim) => ledger.verify(claim)));
   const confirmedCount = claims.filter((c) => c.status === 'confirmed').length;
-  const toSearch = claims.filter((c) => c.status !== 'confirmed' && !ledger.settledByReference(c));
-  logCallback(`Claim check: ${confirmedCount} of ${claims.length} claims confirmed on the cited page; ${toSearch.length} need a neutral search.`);
+  const unsettled = claims.filter((c) => c.status !== 'confirmed' && !ledger.settledByReference(c));
+  // Neutral searches are for claims that answer the question; side details the cited page did not
+  // confirm stay in the ledger as "not confirmed" (and are reported that way), without a search.
+  const toSearch = unsettled.filter((c) => c.answersQuestion);
+  unsettled.filter((c) => !c.answersQuestion).forEach((c) => {
+    c.checkNote = `${c.checkNote || 'not confirmed'}; background detail, no verification search`;
+  });
+  const unreadable = claims.filter((c) => /could not be read|no cited URL/.test(c.checkNote || '')).length;
+  const notStated = claims.filter((c) => /does not state/.test(c.checkNote || '')).length;
+  const byListing = claims.filter((c) => ledger.settledByReference(c)).length;
+  logCallback(`Claim check: ${confirmedCount} of ${claims.length} claims confirmed (${byListing} settled by a Google Maps listing); ${notStated} not stated on the cited page; ${unreadable} cited page unreadable or missing; ${toSearch.length} answer the question and go to neutral searches grouped by entity; ${unsettled.length - toSearch.length} background details left as not confirmed.`);
+  // One neutral search per entity, naming every attribute still unconfirmed for it (never the values).
+  // Attributes another agent already searched for the same entity reuse that search.
   const neutral: Array<{ claim: Claim; query: string; reused: boolean; result: SearchResult }> = [];
-  const seenKeys = new Set<string>();
-  await Promise.all(toSearch.map(async (claim) => {
-    const key = `${claim.entity}|${claim.attribute}`.toLowerCase();
-    if (seenKeys.has(key)) return;
-    seenKeys.add(key);
-    const query = ledger.neutralQuery(claim);
-    const shared = ledger.shareNeutralSearch(claim, (q) => singleSearch(q, `Find ${claim.attribute} of ${claim.entity}, with its source and date.${questionLine}`, l2Model, logCallback, { signal: options?.signal }));
-    if (shared.reused) logCallback(`REUSED: neutral check "${query}" already run by another agent this run.`);
-    const result = await shared.promise as SearchResult;
-    neutral.push({ claim, query, reused: shared.reused, result });
+  const byEntity = new Map<string, Claim[]>();
+  toSearch.forEach((c) => {
+    const key = c.entity.toLowerCase().trim();
+    byEntity.set(key, [...(byEntity.get(key) || []), c]);
+  });
+  await Promise.all(Array.from(byEntity.values()).map(async (group) => {
+    const shared = ledger.shareEntitySearch(group, (q) => singleSearch(q, `Find these facts about ${group[0].entity}, each with its source and date.${questionLine}`, l2Model, logCallback, { signal: options?.signal }));
+    for (const entry of shared) {
+      if (entry.reused) logCallback(`REUSED: neutral check "${entry.query}" already run by another agent this run.`);
+      const result = await entry.promise as SearchResult;
+      neutral.push({ claim: group[0], query: entry.query, reused: entry.reused, result });
+    }
   }));
   neutral.forEach((n) => { if (n.result.error && !n.reused) errors.push(n.result.error); });
   const ran = neutral.filter((n) => !n.reused);

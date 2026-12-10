@@ -43,8 +43,17 @@ assert.equal(findConfirmingSentence("Launched in 120215 units", { entity: "x", a
   assert.equal(await first.promise, "James Webb Space Telescope Development cost", "neutral query never contains the value");
   assert.equal(second.reused, true);
   assert.equal(searches, 1, "one neutral search per entity+attribute per run");
+  // entity-grouped neutral searches: one query per entity naming its open attributes; reuse by attribute
+  const shop = (attribute, value) => ledger.add({ entity: "Lakewood Auto", attribute, value, sourceUrl: "https://x.example/" + attribute });
+  let entitySearches = 0;
+  const run1 = ledger.shareEntitySearch([shop("hours", "8-6"), shop("warranty", "24 months")], async (q) => { entitySearches += 1; return q; });
+  assert.equal(run1.length, 1);
+  assert.equal(await run1[0].promise, "Lakewood Auto hours, warranty");
+  const run2 = ledger.shareEntitySearch([shop("hours", "9-5"), shop("owner since", "1998")], async (q) => { entitySearches += 1; return q; });
+  assert.deepEqual(run2.map((r) => [r.query, r.reused]), [["Lakewood Auto hours, warranty", true], ["Lakewood Auto owner since", false]]);
+  assert.equal(entitySearches, 2);
   const summary = ledger.summaryForReport();
-  assert.match(summary, /CLAIM LEDGER \(3 claims/);
+  assert.match(summary, /CLAIM LEDGER \(7 claims/);
   assert.match(summary, /DISPUTED/);
   assert.match(summary, /\$10 billion/);
 }
