@@ -36,6 +36,7 @@ const OPENAI_API_URL = "https://api.openai.com/v1/responses";
 import { resolveProxyBaseUrl } from "./proxyBaseUrl";
 import { apiFetch, directFetch } from "./apiClient";
 import { sendWithRateLimitRetry } from "./rateLimitRetry";
+import { isContextLengthError, plannedInputChars, maxInputTokensFor, writeFromAllEvidence, type EvidenceBlock, type SynthesisInfo } from "./synthesisChunks";
 
 const PROXY_BASE_URL = resolveProxyBaseUrl();
 const USE_PROXY = PROXY_BASE_URL.length > 0;
@@ -46,6 +47,13 @@ type RequestOptions = {
   signal?: AbortSignal;
   /** Run-log line for each rate-limit retry of this call (falls back to the run-wide logger). */
   onRetry?: (message: string) => void;
+  /** 'check': a pooled verification search (its cost is measured apart, for the checkpoint's estimate). */
+  usageKind?: 'check';
+  /**
+   * The caller handles a "too long for the model" refusal itself (it splits the input and sends it
+   * again), so such a refusal is not counted as a failed call. It is still logged by the caller.
+   */
+  contextRefusalHandled?: boolean;
 };
 
 // Run-wide logger for rate-limit retries of calls that have no agent log of their own.
@@ -125,13 +133,14 @@ const requestOpenAIRaw = async (body: Record<string, unknown>, options?: Request
 const requestOpenAI = async (body: Record<string, unknown>, options?: RequestOptions) => {
   try {
     const json = await requestOpenAIRaw(body, options);
-    recordOpenAIResponse(String(body.model || ""), json);
+    recordOpenAIResponse(String(body.model || ""), json, options?.usageKind);
     if (json?.status === "failed" && json?.error) {
       recordAiFailure("openai", new Error(`OpenAI response failed: ${json.error?.message || JSON.stringify(json.error)}`));
     }
     return json;
   } catch (error) {
-    if ((error as any)?.name !== "AbortError") recordAiFailure("openai", error);
+    const handledRefusal = options?.contextRefusalHandled && isContextLengthError(error);
+    if ((error as any)?.name !== "AbortError" && !handledRefusal) recordAiFailure("openai", error);
     throw error;
   }
 };
@@ -602,7 +611,33 @@ type DeepResearchModelOptions = {
   claimLedger?: ClaimLedger;
   /** false: return the L1 search only (used when the text only feeds the classifier). */
   claimCheck?: boolean;
+  /**
+   * (H) true: the agent checks its claims on their cited pages and stops there. Its unconfirmed
+   * facts are pooled with every other agent's and searched once per round, after the verification
+   * checkpoint (Overseer judgement, then the user's approval). The agent launches no search of its own.
+   */
+  poolNeutralChecks?: boolean;
 };
+
+const POOLED_CHECKS_NOTE = "pooled with every other agent's unconfirmed facts and searched once for the whole round, after the verification checkpoint; see the \"Verification checks\" findings and the claim ledger";
+
+/** An agent's findings text: its search results and each of its claims with the claim's current check result. */
+export const renderResearchText = (level1Text: string, claims: Claim[], neutralBlock: string) => {
+  const claimLines = claims.map((c) => `- [${c.status.toUpperCase()}${c.confirmedOn ? ` ON ${c.confirmedOn}` : ''}]${c.kind === 'view' ? ` [VIEW of ${c.speaker || 'the source'}]` : ''} ${c.entity} | ${c.attribute} | ${c.value} | ${c.sourceUrl || 'no URL'}${c.evidence ? ` | page says: "${c.evidence}"` : ''}${c.checkNote ? ` | ${c.checkNote}` : ''}${c.pageNote ? ` | ${c.pageNote}` : ''}`);
+  return `
+    LEVEL 1 FINDINGS (Broad):
+    ${level1Text}
+
+    CLAIM CHECK (each claim read against its cited page):
+    ${claimLines.join("\n    ") || 'no claims extracted'}
+
+    NEUTRAL CHECKS (claims the cited page did not confirm; searched by entity + attribute only):
+    ${neutralBlock}
+  `;
+};
+
+/** The same text for an agent whose checks were pooled (statuses as they stand now). */
+export const renderPooledResearchText = (level1Text: string, claims: Claim[]) => renderResearchText(level1Text, claims, POOLED_CHECKS_NOTE);
 
 export const performDeepResearch = async (
   agentName: string,
@@ -696,6 +731,24 @@ export const performDeepResearch = async (
   // only for claims the page could not confirm.
   await Promise.all(claims.map((claim) => ledger.verify(claim)));
   const confirmedCount = claims.filter((c) => c.status === 'confirmed').length;
+  if (options?.poolNeutralChecks) {
+    // (H) No searches from this agent: the round pools every agent's unconfirmed facts.
+    Array.from(new Set(claims.map((c) => c.pageNote).filter((n): n is string => Boolean(n)))).forEach((note) => logCallback(`CLAIM CHECK WARNING: ${note}`));
+    const viewCount = claims.filter((c) => c.kind === 'view').length;
+    const unconfirmedFacts = claims.filter((c) => c.kind !== 'view' && c.status !== 'confirmed');
+    logCallback(`Claim check: ${confirmedCount} of ${claims.length} claims confirmed on their cited pages (${claims.filter((c) => ledger.settledByReference(c)).length} settled by a Google Maps listing, ${claims.filter((c) => c.confirmedFromPdf).length} from PDF text, ${claims.filter((c) => c.confirmedBy === 'sentence').length} by the quoted source sentence); ${viewCount} attributed views (no searches for views); ${unconfirmedFacts.length} facts not confirmed (${unconfirmedFacts.filter((c) => /could not be read|no cited URL/.test(c.checkNote || '')).length} with an unreadable or missing page). This agent launches no verification search: unconfirmed facts are pooled for the round's verification checkpoint.`);
+    const uniquePooledSources = Array.from(new Map(level1.sources.map((item: any) => [item.uri, item])).values());
+    logCallback(`Research Complete. Indexed ${uniquePooledSources.length} unique sources.`);
+    return {
+      text: renderPooledResearchText(level1.text, claims),
+      level1Text: level1.text,
+      sources: uniquePooledSources,
+      errors,
+      claims,
+      failedSearches: 0,
+      totalSearches: 1
+    };
+  }
   // Neutral searches are for facts that answer the question; side details the cited page did not
   // confirm stay in the ledger as "not confirmed" (and are reported that way), without a search.
   // Views (opinions, criticisms) are reported as attributed to whoever holds them, never searched.
@@ -741,17 +794,11 @@ export const performDeepResearch = async (
   const allSources = [...level1.sources, ...neutral.flatMap(n => n.result.sources)];
   const uniqueSources = Array.from(new Map(allSources.map((item: any) => [item.uri, item])).values());
 
-  const claimLines = claims.map((c) => `- [${c.status.toUpperCase()}${c.confirmedOn ? ` ON ${c.confirmedOn}` : ''}]${c.kind === 'view' ? ` [VIEW of ${c.speaker || 'the source'}]` : ''} ${c.entity} | ${c.attribute} | ${c.value} | ${c.sourceUrl || 'no URL'}${c.evidence ? ` | page says: "${c.evidence}"` : ''}${c.checkNote ? ` | ${c.checkNote}` : ''}${c.pageNote ? ` | ${c.pageNote}` : ''}`);
-  const combinedText = `
-    LEVEL 1 FINDINGS (Broad):
-    ${level1.text}
-
-    CLAIM CHECK (each claim read against its cited page):
-    ${claimLines.join("\n    ") || 'no claims extracted'}
-
-    NEUTRAL CHECKS (claims the cited page did not confirm; searched by entity + attribute only):
-    ${neutral.map((n) => `Query: ${n.query}${n.reused ? ' (shared with another agent)' : ''}\nResult: ${n.result.error ? `[search failed: ${n.result.error}]` : n.result.text}`).join("\n---\n") || 'none needed'}
-  `;
+  const combinedText = renderResearchText(
+    level1.text,
+    claims,
+    neutral.map((n) => `Query: ${n.query}${n.reused ? ' (shared with another agent)' : ''}\nResult: ${n.result.error ? `[search failed: ${n.result.error}]` : n.result.text}`).join("\n---\n") || 'none needed'
+  );
 
   logCallback(`Research Complete. Indexed ${uniqueSources.length} unique sources.`);
 
@@ -763,6 +810,32 @@ export const performDeepResearch = async (
     failedSearches: ran.filter(n => n.result.error).length,
     totalSearches: 1 + ran.length
   };
+};
+
+// --- VERIFICATION CHECKPOINT (H + gates) ---
+
+/** Gate 1: the Overseer model judges the round's pooled check requests (prompt built in verificationCheckpoint.ts). */
+export const judgeVerificationRound = async (
+  prompt: string,
+  modelOverrides?: ModelOverrides,
+  options?: RequestOptions
+) => {
+  ensureOpenAIReady();
+  const model = resolveRoleModel('overseer_planning', modelOverrides);
+  return jsonRequest(model, prompt, options);
+};
+
+/** One approved verification search (neutral: the query names the subject and the facts wanted, never a value). */
+export const runVerificationSearch = async (
+  query: string,
+  subject: string,
+  logCallback: (msg: string) => void,
+  options?: { modelOverrides?: ModelOverrides; signal?: AbortSignal; researchQuestion?: string }
+): Promise<SearchResult> => {
+  ensureOpenAIReady();
+  const model = resolveRoleModel('deep_research_l2', options?.modelOverrides);
+  const questionLine = options?.researchQuestion ? ` Research question: ${options.researchQuestion}.` : '';
+  return singleSearch(query, `Find these facts about ${subject}, each with its source and date.${questionLine}`, model, logCallback, { signal: options?.signal, usageKind: 'check' });
 };
 
 // --- PHASE 3: CRITIQUE ---
@@ -812,6 +885,15 @@ export const critiqueAndFindGaps = async (
 };
 
 // --- PHASE 4: GRAND SYNTHESIS ---
+export type SynthesisHooks = {
+  /** progress and warnings for the run log (parts, provider refusals, evidence that could not be read) */
+  log?: (message: string, level?: "info" | "warning" | "error") => void;
+  /** how the evidence reached the writer (one request, or condensed in parts) */
+  onInfo?: (info: SynthesisInfo) => void;
+  /** tests: the model's maximum input tokens */
+  maxInputTokens?: number;
+};
+
 export const synthesizeGrandReport = async (
   topic: string,
   allFindings: any[],
@@ -819,18 +901,23 @@ export const synthesizeGrandReport = async (
   authorityFloor: number = 70,
   modelOverrides?: ModelOverrides,
   options?: RequestOptions,
-  answerContext?: AnswerContext
+  answerContext?: AnswerContext,
+  hooks?: SynthesisHooks
 ) => {
   ensureOpenAIReady();
   const model = resolveRoleModel('synthesis', modelOverrides);
   const currentDate = new Date().toDateString();
   const allowRawStorage = !isAddressLike(topic);
 
-  // Combine huge amount of text
-  const combinedText = allFindings.map(f => `
+  // Every finding in full, one block each. If all of it is more than the model accepts in one
+  // request, it is condensed part by part (never truncated): see synthesisChunks.ts.
+  const evidenceBlocks: EvidenceBlock[] = allFindings.map(f => ({
+    label: String(f.source || 'finding'),
+    text: `
     AGENT: ${f.source}
     ${f.focus ? `FOCUS: ${f.focus}\n    ` : ""}${f.query ? `SEARCH: ${f.query}\n    ` : ""}RAW DATA: ${f.content}
-  `).join("\n====================\n");
+  `
+  }));
 
   const preferredSourcesText = preferredSources.length > 0
     ? `PREFERRED / HISTORICALLY SUCCESSFUL SOURCES (ordered by authority + recency; use as guidance, not an exclusive allowlist):\n${preferredSources.join('\n')}\n`
@@ -850,10 +937,10 @@ export const synthesizeGrandReport = async (
     `
     : '';
 
-  const buildPrompt = (input: string, strict: boolean) => `
+  const buildPrompt = (input: string, strict: boolean, condensedNote = "") => `
     Topic: ${topic}
     Current Date: ${currentDate}
-    INPUT DATA:
+    ${condensedNote}INPUT DATA:
     ${input}
 
     ${preferredSourcesText}
@@ -884,33 +971,84 @@ export const synthesizeGrandReport = async (
     ${strict ? "Return ONLY a valid JSON object. Do not include markdown, code fences, or extra text." : "Return JSON."}
   `;
 
-  const initialPrompt = buildPrompt(combinedText, false);
-  const initial = await jsonRequestWithRaw(model, initialPrompt, options);
-  const initialParsed = initial.parsed.data;
-  if (initialParsed && isValidReportData(initialParsed) && initialParsed.sections.length > 0) {
-    return coerceReportData(initialParsed, topic);
-  }
-  if (initial.raw && allowRawStorage) storeRawSynthesis(initial.raw, "initial");
-  const initialFallback = initialParsed ? coerceReportData(initialParsed, topic) : null;
+  // A request refused as too long is split and sent again below; it is not a failed call.
+  const synthesisOptions: RequestOptions = { ...options, contextRefusalHandled: true };
+  const writeFinal = async (input: string, condensed: { parts: number; passes: number } | null) => {
+    const note = condensed
+      ? `NOTE: the evidence gathered was too long for one request, so the INPUT DATA below is evidence notes condensed from ALL of it (${condensed.parts} parts). Treat the notes as the evidence; keep every claim-ledger marking they carry.\n    `
+      : "";
+    const initialPrompt = buildPrompt(input, false, note);
+    const initial = await jsonRequestWithRaw(model, initialPrompt, synthesisOptions);
+    const initialParsed = initial.parsed.data;
+    if (initialParsed && isValidReportData(initialParsed) && initialParsed.sections.length > 0) {
+      return coerceReportData(initialParsed, topic);
+    }
+    if (initial.raw && allowRawStorage) storeRawSynthesis(initial.raw, "initial");
+    const initialFallback = initialParsed ? coerceReportData(initialParsed, topic) : null;
 
-  const retryPrompt = buildPrompt(combinedText, true);
-  const retry = await jsonRequestWithRaw(model, retryPrompt, options);
-  const retryParsed = retry.parsed.data;
-  if (retryParsed && isValidReportData(retryParsed) && retryParsed.sections.length > 0) {
-    return coerceReportData(retryParsed, topic);
-  }
-  if (retry.raw && allowRawStorage) storeRawSynthesis(retry.raw, "retry");
-  if (retryParsed) {
-    return coerceReportData(retryParsed, topic);
-  }
-  if (initialFallback) {
-    return initialFallback;
-  }
+    const retryPrompt = buildPrompt(input, true, note);
+    const retry = await jsonRequestWithRaw(model, retryPrompt, synthesisOptions);
+    const retryParsed = retry.parsed.data;
+    if (retryParsed && isValidReportData(retryParsed) && retryParsed.sections.length > 0) {
+      return coerceReportData(retryParsed, topic);
+    }
+    if (retry.raw && allowRawStorage) storeRawSynthesis(retry.raw, "retry");
+    if (retryParsed) {
+      return coerceReportData(retryParsed, topic);
+    }
+    if (initialFallback) {
+      return initialFallback;
+    }
 
-  return {
-    __rawText: retry.raw || initial.raw,
-    __parseError: retry.parsed.error?.message || initial.parsed.error?.message || "JSON parse failed"
+    return {
+      __rawText: retry.raw || initial.raw,
+      __parseError: retry.parsed.error?.message || initial.parsed.error?.message || "JSON parse failed"
+    };
   };
+
+  // One part of the evidence -> notes that keep every fact, figure, source URL and ledger marking.
+  const digest = async (part: { labels: string[]; text: string }, index: number, total: number, pass: number) => {
+    const resp = await requestOpenAI({
+      model,
+      input: `
+    Topic: ${topic}
+    Current Date: ${currentDate}
+
+    You are preparing evidence notes for the writer of a research report. The evidence gathered is too
+    long for one request, so it is read in ${total} parts${pass > 1 ? ` (this is condensing pass ${pass}: the part below is already notes)` : ""}. The writer will see ONLY your notes for this
+    part, so the notes must carry everything the report could need from it.
+
+    Write down EVERY fact, figure, date, name, place, decision, status, contact detail, record count,
+    quote, attributed opinion (with who holds it) and disagreement between sources in this part that
+    bears on the topic, each with the URL of its source exactly as written. Keep exact values: do not
+    round, do not merge different values, do not resolve conflicts. Keep every claim-ledger marking on
+    the fact it belongs to (CONFIRMED, CONFIRMED ON ANOTHER PAGE, DISPUTED, NOT CONFIRMED, attributed
+    view, and notes such as "verification search not run"). Keep open gaps, failed searches and
+    "not available" notices. Leave out only navigation text, repetition and wording that carries no
+    information. Add nothing that is not in the part.
+
+    Return plain text notes under the same headings as the part (AGENT: ..., claim ledger sections).
+
+    PART ${index + 1} OF ${total}:
+    ${part.text}
+  `
+    }, synthesisOptions);
+    return extractOutputText(resp);
+  };
+
+  const maxInputTokens = hooks?.maxInputTokens ?? maxInputTokensFor(model);
+  const { result, info } = await writeFromAllEvidence({
+    model,
+    blocks: evidenceBlocks,
+    budgetChars: plannedInputChars(model, hooks?.maxInputTokens),
+    finalOverheadChars: buildPrompt("", true, "").length + 400,
+    maxInputTokens,
+    writeFinal,
+    digest,
+    log: hooks?.log
+  });
+  hooks?.onInfo?.(info);
+  return result;
 };
 
 // --- OPEN DATA FIRST: choose free official sources before any web search ---

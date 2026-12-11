@@ -59,4 +59,9 @@ const payloadWithoutAllowlist = buildUniversalSettingsPayload({
 });
 assert.ok(!('accessAllowlist' in payloadWithoutAllowlist));
 
+// Verification checkpoint countdown: default 120 seconds, a saved value is kept, an unusable one falls back.
+assert.equal(payload.runConfig.checkpointCountdownSeconds, 120);
+assert.equal(buildUniversalSettingsPayload({ provider: 'openai', runConfig: { ...runConfig, checkpointCountdownSeconds: 45 }, modelOverrides: {} }).runConfig.checkpointCountdownSeconds, 45);
+assert.equal(buildUniversalSettingsPayload({ provider: 'openai', runConfig: { ...runConfig, checkpointCountdownSeconds: 0 }, modelOverrides: {} }).runConfig.checkpointCountdownSeconds, 120);
+
 console.log('settings-serialization.test.mjs: ok');

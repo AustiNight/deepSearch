@@ -93,6 +93,7 @@ type RunConfig = {
   earlyStopNewDomains: number;
   earlyStopNewSources: number;
   estimatedCallLatencyMs?: number;
+  checkpointCountdownSeconds?: number;
   priorityWeights?: {
     method?: {
       llm_method_discovery?: number;
@@ -402,6 +403,10 @@ const normalizeRunConfig = (rawConfig: unknown): RunConfig => {
     Math.floor(toNumber(base.estimatedCallLatencyMs, 60000))
   );
 
+  // Seconds the verification checkpoint dialog waits for an answer (default 120, at least 1).
+  const rawCountdown = toNumber(base.checkpointCountdownSeconds, 120);
+  const checkpointCountdownSeconds = rawCountdown >= 1 ? Math.floor(rawCountdown) : 120;
+
   const normalizeWeight = (value: unknown, fallback: number) => clamp(toNumber(value, fallback), 0, 1);
   const rawPriority = (base.priorityWeights && typeof base.priorityWeights === "object")
     ? base.priorityWeights as Record<string, unknown>
@@ -440,6 +445,7 @@ const normalizeRunConfig = (rawConfig: unknown): RunConfig => {
     earlyStopNewDomains,
     earlyStopNewSources,
     estimatedCallLatencyMs,
+    checkpointCountdownSeconds,
     priorityWeights
   };
 };

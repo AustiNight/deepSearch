@@ -29,6 +29,13 @@ export const OPENAI_PRICES_PER_1M: Record<string, ModelPrice> = {
 
 export const OPENAI_WEB_SEARCH_PER_CALL = 10.0 / 1000;
 
+// Long-context pricing (model pages, e.g. https://developers.openai.com/api/docs/models/gpt-6.2-sol,
+// checked 2026-12-11): a request with more than 272K input tokens is billed at 2x the input and
+// cached-input rates and 1.5x the output rate, for the whole request.
+export const OPENAI_LONG_CONTEXT_INPUT_TOKENS = 272_000;
+export const OPENAI_LONG_CONTEXT_INPUT_MULTIPLIER = 2;
+export const OPENAI_LONG_CONTEXT_OUTPUT_MULTIPLIER = 1.5;
+
 // Google Places API (New), list prices from https://developers.google.com/maps/billing-and-pricing/pricing
 // (checked 2026-12-10): Text Search Enterprise $35 per 1,000 requests after 1,000 free a month;
 // Place Details Enterprise $20 per 1,000 after 1,000 free a month. The panel shows list price
@@ -78,6 +85,15 @@ export type UsageSnapshot = {
   placesTextSearchCalls: number;
   placesDetailsCalls: number;
   placesCostUsd: number;
+  /** Model requests that ran a web search (research and verification), and what they cost in all (tokens + searches). */
+  searchRequests: number;
+  searchRequestCostUsd: number;
+  /** The part of those that were pooled verification searches. */
+  checkRequests: number;
+  checkRequestCostUsd: number;
+  /** Requests over 272K input tokens (billed at long-context rates) and the extra that cost. */
+  longContextCalls: number;
+  longContextExtraUsd: number;
   unpricedModels: string[];
   byModel: UsageModelTotals[];
   failures: UsageFailure[];
@@ -109,6 +125,12 @@ let rateLimitRetries = 0;
 let rateLimitWaitMs = 0;
 let placesTextSearchCalls = 0;
 let placesDetailsCalls = 0;
+let searchRequests = 0;
+let searchRequestCostUsd = 0;
+let checkRequests = 0;
+let checkRequestCostUsd = 0;
+let longContextCalls = 0;
+let longContextExtraUsd = 0;
 const listeners = new Set<Listener>();
 let notifyScheduled = false;
 
@@ -162,12 +184,18 @@ export const getUsageSnapshot = (): UsageSnapshot => {
     duplicateSearchesReused,
     rateLimitRetries,
     rateLimitWaitMs,
-    costUsd: tokenCostUsd + webSearchCostUsd + placesCost(),
-    tokenCostUsd,
+    costUsd: tokenCostUsd + longContextExtraUsd + webSearchCostUsd + placesCost(),
+    tokenCostUsd: tokenCostUsd + longContextExtraUsd,
     webSearchCostUsd,
     placesTextSearchCalls,
     placesDetailsCalls,
     placesCostUsd: placesCost(),
+    searchRequests,
+    searchRequestCostUsd,
+    checkRequests,
+    checkRequestCostUsd,
+    longContextCalls,
+    longContextExtraUsd,
     unpricedModels: models.filter((m) => !m.priced).map((m) => `${m.provider}:${m.model}`),
     byModel: models,
     failures: failures.slice(),
@@ -207,6 +235,12 @@ export const resetUsageLedger = (nextRunId: string | null = null) => {
   rateLimitWaitMs = 0;
   placesTextSearchCalls = 0;
   placesDetailsCalls = 0;
+  searchRequests = 0;
+  searchRequestCostUsd = 0;
+  checkRequests = 0;
+  checkRequestCostUsd = 0;
+  longContextCalls = 0;
+  longContextExtraUsd = 0;
   notify();
 };
 
@@ -221,7 +255,7 @@ const bucket = (provider: 'openai' | 'google', model: string) => {
 };
 
 /** Record an OpenAI Responses API result (usage + web_search_call items). */
-export const recordOpenAIResponse = (requestedModel: string, resp: any) => {
+export const recordOpenAIResponse = (requestedModel: string, resp: any, kind?: 'check') => {
   const model = typeof resp?.model === 'string' && resp.model ? resp.model : requestedModel;
   // Bucket by requested id so the UI shows the ids the app chose; price by the served id.
   const entry = bucket('openai', requestedModel || model);
@@ -233,7 +267,30 @@ export const recordOpenAIResponse = (requestedModel: string, resp: any) => {
   entry.outputTokens += Number(usage.output_tokens) || 0;
   entry.reasoningTokens += Number(usage.output_tokens_details?.reasoning_tokens) || 0;
   const output = Array.isArray(resp?.output) ? resp.output : [];
-  entry.webSearchCalls += output.filter((item: any) => item?.type === 'web_search_call').length;
+  const webSearches = output.filter((item: any) => item?.type === 'web_search_call').length;
+  entry.webSearchCalls += webSearches;
+  // This one request's cost, for the measured cost per search request (verification checkpoint).
+  const price = matchOpenAIPrice(model) || matchOpenAIPrice(requestedModel);
+  const inputTokens = Number(usage.input_tokens) || 0;
+  const cachedTokens = Number(usage.input_tokens_details?.cached_tokens) || 0;
+  const outputTokens = Number(usage.output_tokens) || 0;
+  const inputCost = price ? (Math.max(0, inputTokens - cachedTokens) * price.input + cachedTokens * price.cachedInput) / 1e6 : 0;
+  const outputCost = price ? (outputTokens * price.output) / 1e6 : 0;
+  let extra = 0;
+  if (inputTokens > OPENAI_LONG_CONTEXT_INPUT_TOKENS) {
+    longContextCalls += 1;
+    extra = inputCost * (OPENAI_LONG_CONTEXT_INPUT_MULTIPLIER - 1) + outputCost * (OPENAI_LONG_CONTEXT_OUTPUT_MULTIPLIER - 1);
+    longContextExtraUsd += extra;
+  }
+  const requestCost = inputCost + outputCost + extra + webSearches * OPENAI_WEB_SEARCH_PER_CALL;
+  if (webSearches > 0 || kind === 'check') {
+    searchRequests += 1;
+    searchRequestCostUsd += requestCost;
+  }
+  if (kind === 'check') {
+    checkRequests += 1;
+    checkRequestCostUsd += requestCost;
+  }
   notify();
 };
 

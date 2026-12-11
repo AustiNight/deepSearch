@@ -25,6 +25,8 @@ import { isSystemTestTopic } from './data/verticalLogic';
 import { fetchSocrataRagChunksById, querySocrataRag } from './services/socrataRagClient';
 import { getRagUsageLog } from './services/ragTelemetry';
 import type { RagChunk } from './services/ragIndex';
+import { CheckpointDialog } from './components/CheckpointDialog';
+import { DEFAULT_CHECKPOINT_COUNTDOWN_SECONDS, resolveCountdownSeconds } from './services/verificationCheckpoint';
 import {
   clearOpenDataPersistentConfig,
   getOpenDataConfig,
@@ -181,6 +183,7 @@ const DEFAULT_RUN_CONFIG: RunConfig = {
   earlyStopNewDomains: ENV_EARLY_STOP_NEW_DOMAINS,
   earlyStopNewSources: ENV_EARLY_STOP_NEW_SOURCES,
   estimatedCallLatencyMs: ENV_ESTIMATED_CALL_LATENCY_MS,
+  checkpointCountdownSeconds: DEFAULT_CHECKPOINT_COUNTDOWN_SECONDS,
   priorityWeights: clonePriorityWeights()
 };
 
@@ -564,7 +567,9 @@ const App: React.FC = () => {
         const earlyStopNewSources = parseEnvNumber(parsed?.earlyStopNewSources?.toString(), ENV_EARLY_STOP_NEW_SOURCES);
         const estimatedCallLatencyMs = parseEnvNumber(parsed?.estimatedCallLatencyMs?.toString(), ENV_ESTIMATED_CALL_LATENCY_MS);
         const priorityWeights = normalizePriorityWeights(parsed?.priorityWeights);
+        const checkpointCountdownSeconds = resolveCountdownSeconds(parsed?.checkpointCountdownSeconds);
         resolvedRunConfig = {
+          checkpointCountdownSeconds,
           minAgents,
           maxAgents: Math.max(minAgents, maxAgents),
           maxMethodAgents,
@@ -658,7 +663,9 @@ const App: React.FC = () => {
     const earlyStopNewSources = Math.max(0, Math.floor(Number.isFinite(rawNewSources) ? rawNewSources : ENV_EARLY_STOP_NEW_SOURCES));
     const estimatedCallLatencyMs = Math.max(500, Math.floor(Number.isFinite(rawEstimatedLatency) ? rawEstimatedLatency : ENV_ESTIMATED_CALL_LATENCY_MS));
     const priorityWeights = normalizePriorityWeights(draftRunConfig.priorityWeights);
+    const checkpointCountdownSeconds = resolveCountdownSeconds(draftRunConfig.checkpointCountdownSeconds);
     const nextRunConfig = {
+      checkpointCountdownSeconds,
       minAgents,
       maxAgents,
       maxMethodAgents,
@@ -862,7 +869,9 @@ const App: React.FC = () => {
     operatorExplainability,
     operatorTuning,
     updateOperatorTuningLive,
-    sourceLearningUpdate
+    sourceLearningUpdate,
+    checkpoint,
+    resolveCheckpoint
   } = useOverseer();
   const visibleAgents = showGuardrailDebug
     ? agents
@@ -1110,6 +1119,16 @@ const App: React.FC = () => {
            </button>
         </div>
       </header>
+
+      {/* Verification checkpoint (gate 2): the run is paused until the user answers or the countdown ends */}
+      {checkpoint && (
+        <CheckpointDialog
+          key={checkpoint.id}
+          prompt={checkpoint}
+          onApprove={() => resolveCheckpoint('approve')}
+          onStop={() => resolveCheckpoint('stop')}
+        />
+      )}
 
       {/* Auth Modal */}
       {showAuth && REQUIRES_PASSWORD && (
@@ -1545,6 +1564,25 @@ const App: React.FC = () => {
                 </div>
                 <p className="text-[10px] text-gray-500 mt-1">
                   Example: MIN_ROUNDS 2 / MAX_ROUNDS 6 ensures a second pass while still capping long runs.
+                </p>
+                <label className="block text-xs font-mono text-gray-400 mt-4 mb-2" htmlFor="checkpoint-countdown-seconds">VERIFICATION CHECKPOINT</label>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[10px] font-mono text-gray-500 mb-1" htmlFor="checkpoint-countdown-seconds">COUNTDOWN (SECONDS)</label>
+                    <input
+                      id="checkpoint-countdown-seconds"
+                      data-testid="checkpoint-countdown-setting"
+                      type="number"
+                      min={1}
+                      step={1}
+                      value={draftRunConfig.checkpointCountdownSeconds ?? DEFAULT_CHECKPOINT_COUNTDOWN_SECONDS}
+                      onChange={(e) => setDraftRunConfig(prev => ({ ...prev, checkpointCountdownSeconds: Number(e.target.value) }))}
+                      className="w-full bg-black border border-gray-700 rounded p-2 text-xs focus:border-cyber-green outline-none transition-colors font-mono text-cyber-green"
+                    />
+                  </div>
+                </div>
+                <p className="text-[10px] text-gray-500 mt-1">
+                  After each research round the Overseer judges whether more verification searches are worth paying for. If it says yes, the run pauses and asks you, showing the cost so far and an estimate for the round. This is how long the dialog waits; with no answer the run stops and writes the report. Default 120.
                 </p>
                 <label className="block text-xs font-mono text-gray-400 mt-4 mb-2">EARLY STOP THRESHOLDS</label>
                 <div className="grid grid-cols-2 gap-2">

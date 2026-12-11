@@ -1,7 +1,10 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
-import { RunError, Agent, AgentStatus, AgentType, LogEntry, FinalReport, Finding, Skill, LLMProvider, ExhaustionMetrics, ModelOverrides, ModelRole, NormalizedSource, PrimaryRecordCoverage, Jurisdiction, SourceTaxonomy, RunConfig, RunMetrics, EvidenceRecoveryMetrics, ConfidenceQualityMetrics, ParcelResolutionMetrics, ReportSection, EvidenceGateDecision, DataGap, OpenDatasetMetadata, PriorityWeights, OperatorTuning, OperatorSnapshot, OperatorPhaseCard, OperatorExplainabilityEvent, SourceLearningStats } from '../types';
+import { RunError, Agent, AgentStatus, AgentType, LogEntry, FinalReport, Finding, Skill, LLMProvider, ExhaustionMetrics, ModelOverrides, ModelRole, NormalizedSource, PrimaryRecordCoverage, Jurisdiction, SourceTaxonomy, RunConfig, RunMetrics, EvidenceRecoveryMetrics, ConfidenceQualityMetrics, ParcelResolutionMetrics, ReportSection, EvidenceGateDecision, DataGap, OpenDatasetMetadata, PriorityWeights, OperatorTuning, OperatorSnapshot, OperatorPhaseCard, OperatorExplainabilityEvent, SourceLearningStats, CheckpointDecision, VerificationCheckpointPrompt } from '../types';
 import { initializeGemini, generateSectorAnalysis as generateSectorAnalysisGemini, performDeepResearch as performDeepResearchGemini, critiqueAndFindGaps as critiqueAndFindGapsGemini, synthesizeGrandReport as synthesizeGrandReportGemini, extractResearchMethods as extractResearchMethodsGemini, validateReport as validateReportGemini, proposeTaxonomyGrowth as proposeTaxonomyGrowthGemini, classifyResearchVertical as classifyResearchVerticalGemini, planOpenDataSources as planOpenDataSourcesGemini } from '../services/geminiService';
-import { initializeOpenAI, generateSectorAnalysis as generateSectorAnalysisOpenAI, performDeepResearch as performDeepResearchOpenAI, critiqueAndFindGaps as critiqueAndFindGapsOpenAI, synthesizeGrandReport as synthesizeGrandReportOpenAI, extractResearchMethods as extractResearchMethodsOpenAI, validateReport as validateReportOpenAI, proposeTaxonomyGrowth as proposeTaxonomyGrowthOpenAI, classifyResearchVertical as classifyResearchVerticalOpenAI, planOpenDataSources as planOpenDataSourcesOpenAI } from '../services/openaiService';
+import { initializeOpenAI, generateSectorAnalysis as generateSectorAnalysisOpenAI, performDeepResearch as performDeepResearchOpenAI, critiqueAndFindGaps as critiqueAndFindGapsOpenAI, synthesizeGrandReport as synthesizeGrandReportOpenAI, extractResearchMethods as extractResearchMethodsOpenAI, validateReport as validateReportOpenAI, proposeTaxonomyGrowth as proposeTaxonomyGrowthOpenAI, classifyResearchVertical as classifyResearchVerticalOpenAI, planOpenDataSources as planOpenDataSourcesOpenAI, judgeVerificationRound, runVerificationSearch, renderPooledResearchText } from '../services/openaiService';
+import { buildCheckPool, buildCheckpointPrompt, buildOverseerPrompt, checkpointReportSection, claimLabel, describeCheckpoint, estimateRoundCost, ledgerCounts, parseOverseerVerdict, resolveCountdownSeconds, STOP_REASON_TEXT, verdictFromFailure, type CheckpointRecord, type OverseerVerdict } from '../services/verificationCheckpoint';
+import { synthesisReportSection, type SynthesisInfo } from '../services/synthesisChunks';
+import { formatUsd } from '../services/usageLedger';
 import { buildReportFromRawText, coerceReportData, looksLikeJsonText } from '../services/reportFormatter';
 import { buildEvidenceGateReasons, classifySourceType, evaluateEvidence, scoreAuthority } from '../services/evidenceGating';
 import { applySectionConfidences, buildCitationRegistry, buildPropertyDossier } from '../services/propertyDossier';
@@ -1872,6 +1875,12 @@ export const useOverseer = () => {
   const [sourceLearningUpdate, setSourceLearningUpdate] = useState<SourceLearningStats[] | null>(null);
   const [operatorTuning, setOperatorTuning] = useState<OperatorTuning>(() => defaultOperatorTuning());
   const [runError, setRunError] = useState<RunError | null>(null);
+  // Verification checkpoint (gate 2): set while the run is paused waiting for the user's decision.
+  const [checkpoint, setCheckpoint] = useState<VerificationCheckpointPrompt | null>(null);
+  const checkpointResolverRef = useRef<((decision: CheckpointDecision) => void) | null>(null);
+  const resolveCheckpoint = useCallback((decision: 'approve' | 'stop') => {
+    checkpointResolverRef.current?.(decision);
+  }, []);
   
   const findingsRef = useRef<Finding[]>([]);
   const runVersionRef = useRef(0);
@@ -1979,6 +1988,8 @@ export const useOverseer = () => {
     setReport(null);
     setRunError(null);
     setFindings([]);
+    setCheckpoint(null);
+    checkpointResolverRef.current = null;
     setOperatorSnapshot(emptyOperatorSnapshot());
     setOperatorPhaseCards(emptyPhaseCards());
     setOperatorExplainability([]);
@@ -2096,6 +2107,8 @@ export const useOverseer = () => {
     setLogs([]);
     setReport(null);
     setRunError(null);
+    setCheckpoint(null);
+    checkpointResolverRef.current = null;
     resetUsageLedger(runId);
     resetOpenAISearchDedupe();
     resetGeminiSearchDedupe();
@@ -2345,6 +2358,8 @@ export const useOverseer = () => {
       failed?: boolean;
       /** Claims pulled from this agent's search results (claim ledger). */
       claims?: any[];
+      /** The agent's search results alone (its findings text is re-rendered when claim statuses change). */
+      level1Text?: string;
     };
     const agentOutcomes = { ran: 0, failed: 0 };
     // One claim ledger per run: claims, cited-page checks and neutral searches shared by all agents.
@@ -2427,7 +2442,8 @@ export const useOverseer = () => {
         focus,
         query,
         logFn,
-        { researchQuestion: topic, claimLedger, ...options }
+        // (H) no agent launches verification searches: unconfirmed facts are pooled per round
+        { researchQuestion: topic, claimLedger, poolNeutralChecks: true, ...options }
       )) as DeepResearchResult;
       agentOutcomes.ran += 1;
       (result?.sources || []).forEach((src: any) => {
@@ -3452,9 +3468,303 @@ export const useOverseer = () => {
             });
             addLog(agentId, agent.name, `Search complete. Sources Vetted: ${result.sources.length}`, 'success');
           }
-          pushFinding({ ...newFinding, focus: search.focus, query: search.initialQuery, rawSources: result.sources, claims: result.claims } as any);
+          pushFinding({ ...newFinding, focus: search.focus, query: search.initialQuery, rawSources: result.sources, claims: result.claims, level1Text: result.level1Text } as any);
         });
         await runSafely(Promise.all(promises));
+      };
+
+      // --- VERIFICATION CHECKPOINT (H + two gates; owner design 2026-12-11) ---
+      // H: no agent launches its own verification searches. After a round, every agent's
+      //    unconfirmed facts are pooled, looked for on the pages already fetched this run (E) and
+      //    grouped once by subject words (F) into one set of check requests.
+      // Gate 1: the Overseer model judges whether the checks are a good investment and returns an
+      //    optimised list of searches. "No" -> straight to the report, with its reason shown.
+      // Gate 2: the user sees the reasoning and a cost estimate and decides. The run is paused
+      //    (nothing is in flight) until "Approve more", "Stop — write report" or the countdown ends.
+      const checkpointRecords: CheckpointRecord[] = [];
+      const checkpointSeen = new Set<string>();
+      const stopState: { stop: { kind: 'overseer_no' | 'stop' | 'timeout'; label: string } | null } = { stop: null };
+      const countdownSeconds = resolveCountdownSeconds(runConfig?.checkpointCountdownSeconds);
+
+      // Agents' findings text shows each claim's status; refresh it when the pool changes statuses.
+      const refreshPooledFindingTexts = () => {
+        findingsRef.current.forEach((f: any) => {
+          if (typeof f?.level1Text === 'string' && Array.isArray(f?.claims)) {
+            f.content = renderPooledResearchText(f.level1Text, f.claims);
+          }
+        });
+      };
+
+      const waitForCheckpointDecision = (prompt: VerificationCheckpointPrompt) => new Promise<CheckpointDecision>((resolve, reject) => {
+        if (!isActive()) {
+          reject(createAbortError('Run aborted'));
+          return;
+        }
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const cleanup = () => {
+          settled = true;
+          if (timer) clearTimeout(timer);
+          signal.removeEventListener('abort', onAbort);
+          if (checkpointResolverRef.current === finish) checkpointResolverRef.current = null;
+        };
+        const finish = (decision: CheckpointDecision) => {
+          if (settled) return;
+          cleanup();
+          if (runVersionRef.current === runVersion) setCheckpoint(null);
+          resolve(decision);
+        };
+        const onAbort = () => {
+          if (settled) return;
+          cleanup();
+          reject(createAbortError('Run aborted'));
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        timer = setTimeout(() => finish('timeout'), Math.max(0, prompt.deadlineAt - Date.now()));
+        checkpointResolverRef.current = finish;
+        setCheckpoint(prompt);
+      });
+
+      const runVerificationCheckpoint = async (
+        round: number,
+        label: string,
+        roundQueries?: string[],
+        roundSources?: string[]
+      ): Promise<'continue' | 'stop'> => {
+        const fresh = claimLedger.all().filter((c) => !checkpointSeen.has(c.id));
+        if (fresh.length === 0) return 'continue';
+        fresh.forEach((c) => checkpointSeen.add(c.id));
+        const phase = `PHASE 2D: VERIFICATION CHECKPOINT (${label.toUpperCase()})`;
+
+        // H: pool, E once over every page of the run, F once across all agents.
+        const pool = await runSafely(buildCheckPool(claimLedger, fresh));
+        if (pool.alreadyCovered.length > 0) {
+          pool.alreadyCovered.forEach(({ claim, query }) => claimLedger.annotate([claim], `covered by a verification search already run this run: "${query}"`));
+        }
+        refreshPooledFindingTexts();
+        const distinctSubjects = new Set(pool.toSearch.map((c) => c.entity.toLowerCase().trim())).size;
+        logOperator(
+          phase,
+          `pooled claim check: ${fresh.length} new claims from every agent`,
+          `${pool.toSearch.length} facts that answer the question are not confirmed on any page -> ${pool.requests.length} check requests (${distinctSubjects} distinct subjects grouped by subject words)`,
+          `${pool.confirmedOnRunPages.length} facts confirmed just now on other pages already fetched this run (${pool.pagesChecked} pages checked, no cost); ${pool.alreadyCovered.length} facts already covered by an earlier verification search; ${pool.background.length} background details left as not confirmed; ${pool.views.length} attributed views not shown on their page (views get no search). No agent launched a verification search of its own.`,
+          'info'
+        );
+        if (pool.requests.length === 0) {
+          logOperator(phase, 'nothing to verify by search', 'no checkpoint needed', undefined, 'info');
+          return 'continue';
+        }
+
+        // Nothing may run behind the checkpoint: let queued background model calls finish first.
+        await runSafely(taxonomyGrowthQueue);
+
+        const counts = ledgerCounts(claimLedger);
+        const usageAtGate1 = getUsageSnapshot();
+        const record: CheckpointRecord = {
+          round,
+          label: `Verification checkpoint, ${label}`,
+          pooledFacts: pool.toSearch.length,
+          requests: pool.requests.length,
+          confirmedOnRunPages: pool.confirmedOnRunPages.length,
+          overseer: 'yes',
+          overseerReasoning: '',
+          verifiedSummary: '',
+          lackingSummary: '',
+          costSoFarUsd: usageAtGate1.costUsd,
+          queriesRun: [],
+          queriesFailed: [],
+          skippedByOverseer: [],
+          notSearched: []
+        };
+        checkpointRecords.push(record);
+
+        const requestClaims = pool.requests.flatMap((r) => r.claims);
+        const finishStop = (kind: 'overseer_no' | 'stop' | 'timeout'): 'stop' => {
+          stopState.stop = { kind, label };
+          const reason = STOP_REASON_TEXT[kind];
+          claimLedger.annotate(requestClaims, `verification search NOT run: ${reason}`);
+          record.notSearched = requestClaims.map((c) => ({ claim: claimLabel(c), reason }));
+          refreshPooledFindingTexts();
+          pushFinding({ source: record.label, content: describeCheckpoint(record), confidence: 1, rawSources: [] } as any);
+          return 'stop';
+        };
+
+        // --- Gate 1: the Overseer's judgement ---
+        updateAgent(overseerId, { status: AgentStatus.THINKING });
+        logOperator(
+          phase,
+          'gate 1: ask the Overseer whether these checks are a good investment',
+          `${pool.requests.length} check requests sent with the ${counts.confirmedFacts} facts already confirmed`,
+          pool.requests.map((r) => `[${r.id}] ${r.query}`).join(' | '),
+          'action'
+        );
+        let verdict: OverseerVerdict;
+        try {
+          const raw = await runSafely(judgeVerificationRound(
+            buildOverseerPrompt({
+              question: topic,
+              round,
+              pool,
+              ledger: claimLedger,
+              costSoFarUsd: usageAtGate1.costUsd,
+              estimate: estimateRoundCost(pool.requests.length, usageAtGate1)
+            }),
+            modelOverrides,
+            requestOptions
+          ));
+          verdict = parseOverseerVerdict(raw, pool.requests);
+        } catch (e: any) {
+          if (e?.name === 'AbortError') throw e;
+          verdict = verdictFromFailure(pool.requests, String(e?.message || e));
+        }
+        record.overseerReasoning = verdict.reasoning;
+        record.verifiedSummary = verdict.verifiedSummary;
+        record.lackingSummary = verdict.lackingSummary;
+        if (verdict.error) {
+          record.overseer = 'failed';
+          record.overseerError = verdict.error;
+          logOperator(
+            phase,
+            'gate 1 FAILED: the Overseer gave no usable judgement',
+            'the unoptimised checks go to the user, who decides',
+            verdict.error,
+            'error'
+          );
+        } else if (!verdict.worthIt) {
+          record.overseer = 'no';
+          logOperator(
+            phase,
+            'gate 1: the Overseer says another verification round is NOT worth its cost',
+            `no verification searches; write the report now (${pool.toSearch.length} facts stay marked not confirmed)`,
+            `Overseer's reason: ${verdict.reasoning || '(none given)'}`,
+            'warning'
+          );
+          return finishStop('overseer_no');
+        } else {
+          logOperator(
+            phase,
+            'gate 1: the Overseer says another verification round may be worth it',
+            `${pool.requests.length} check requests optimised into ${verdict.queries.length} searches${verdict.skipped.length ? `; ${verdict.skipped.length} left out` : ''}${verdict.keptOriginal.length ? `; ${verdict.keptOriginal.length} it did not place keep their own query` : ''}`,
+            `Overseer's reason: ${verdict.reasoning || '(none given)'} | searches: ${verdict.queries.map((q) => `"${q.query}"`).join(' ; ')}${verdict.skipped.length ? ` | left out: ${verdict.skipped.map((x) => `${x.request.subject} (${x.reason})`).join(' ; ')}` : ''}`,
+            'info'
+          );
+        }
+
+        // --- Gate 2: the user's decision (the run is paused; nothing is in flight) ---
+        const usageAtGate2 = getUsageSnapshot();
+        const estimate = estimateRoundCost(verdict.queries.length, usageAtGate2);
+        const prompt = buildCheckpointPrompt({
+          id: generateId(),
+          round,
+          question: topic,
+          verdict,
+          pool,
+          counts,
+          costSoFarUsd: usageAtGate2.costUsd,
+          estimate,
+          countdownSeconds,
+          now: Date.now()
+        });
+        record.costSoFarUsd = usageAtGate2.costUsd;
+        record.estimateUsd = estimate.estimateUsd;
+        record.estimateBasis = estimate.basis;
+        record.countdownSeconds = countdownSeconds;
+        record.verifiedSummary = prompt.verifiedSummary;
+        record.lackingSummary = prompt.lackingSummary;
+        record.skippedByOverseer = prompt.skipped;
+        logOperator(
+          phase,
+          'gate 2: ask the user (run paused)',
+          `waiting up to ${countdownSeconds}s for "Approve more" or "Stop — write report"; no answer = stop and write the report`,
+          `cost so far ${formatUsd(usageAtGate2.costUsd)}; estimated cost of the round ${estimate.estimateUsd === null ? 'unknown' : `about ${formatUsd(estimate.estimateUsd)}`} (${estimate.basis})`,
+          'action'
+        );
+        const decision = await waitForCheckpointDecision(prompt);
+        ensureActive();
+        record.userDecision = decision;
+        if (decision !== 'approve') {
+          logOperator(
+            phase,
+            decision === 'stop' ? 'gate 2: the user chose "Stop — write report"' : `gate 2: no answer in ${countdownSeconds}s`,
+            `no verification searches; write the report now (${pool.toSearch.length} facts stay marked not confirmed)`,
+            STOP_REASON_TEXT[decision],
+            'warning'
+          );
+          return finishStop(decision);
+        }
+        logOperator(phase, 'gate 2: the user approved the round', `run ${verdict.queries.length} verification searches`, undefined, 'success');
+
+        verdict.skipped.forEach((entry) => {
+          const reason = `left out of the verification round by the Overseer: ${entry.reason}`;
+          claimLedger.annotate(entry.request.claims, `verification search NOT run: ${reason}`);
+          record.notSearched.push(...entry.request.claims.map((c) => ({ claim: claimLabel(c), reason })));
+        });
+
+        // --- The approved round: every optimised search, once ---
+        const agentId = generateId();
+        const agentName = `Verification (${label})`;
+        addAgent({
+          id: agentId,
+          name: agentName,
+          type: AgentType.RESEARCHER,
+          status: AgentStatus.SEARCHING,
+          task: `Verification searches approved at the checkpoint (${verdict.queries.length})`,
+          reasoning: verdict.queries.map((q) => q.query),
+          findings: [],
+          parentId: overseerId
+        });
+        const results = await runSafely(Promise.all(verdict.queries.map(async (q) => {
+          usedQueries.add(q.query);
+          const subjects = Array.from(new Set(q.requests.map((r) => r.subject))).join('; ');
+          const promise = runVerificationSearch(q.query, subjects, (msg) => addLog(agentId, agentName, msg, 'info'), { modelOverrides, signal, researchQuestion: topic });
+          claimLedger.recordPooledSearch(q.requests, q.query, promise);
+          const result = await promise;
+          const claims = q.requests.flatMap((r) => r.claims);
+          if (result.error) {
+            claimLedger.annotate(claims, `verification search FAILED (${label}): "${q.query}": ${result.error}`);
+            addLog(agentId, agentName, `VERIFICATION SEARCH FAILED: "${q.query}": ${result.error}`, 'error');
+          } else {
+            claimLedger.annotate(claims, `verification search run (${label}): "${q.query}"; its result is under "Verification checks"`);
+          }
+          return { q, claims, result };
+        })));
+        const usageAfter = getUsageSnapshot();
+        record.actualUsd = Math.max(0, usageAfter.costUsd - usageAtGate2.costUsd);
+        record.queriesRun = results.filter((r) => !r.result.error).map((r) => r.q.query);
+        record.queriesFailed = results.filter((r) => r.result.error).map((r) => r.q.query);
+        const checkSources = results.flatMap((r) => r.result.sources);
+        checkSources.forEach((src: any) => {
+          if (!src?.uri) return;
+          runSourceUris.add(src.uri);
+          const domain = normalizeDomain(src.uri);
+          if (domain) runSourceDomains.add(domain);
+        });
+        roundQueries?.push(...verdict.queries.map((q) => q.query));
+        roundSources?.push(...checkSources.map((src: any) => src.uri).filter(Boolean));
+        refreshPooledFindingTexts();
+        pushFinding({
+          source: `Verification checks (${label})`,
+          content: [
+            `VERIFICATION CHECKS (${label}): searches approved at the verification checkpoint for facts no page of this run confirmed. Each search names a subject and the facts wanted, never the value being checked. A result settles a NOT CONFIRMED claim only if it states the fact with a source.`,
+            ...results.map((r) => `Query: ${r.q.query}\nFacts checked: ${r.claims.map((c) => `${c.entity} | ${c.attribute}`).join('; ')}\nResult: ${r.result.error ? `[search failed: ${r.result.error}]` : r.result.text}`)
+          ].join('\n---\n'),
+          confidence: 0.9,
+          url: checkSources.map((src: any) => src.uri).join(', '),
+          rawSources: checkSources
+        } as any);
+        pushFinding({ source: record.label, content: describeCheckpoint(record), confidence: 1, rawSources: [] } as any);
+        updateAgent(agentId, {
+          status: AgentStatus.COMPLETE,
+          reasoning: [`${record.queriesRun.length} searches run, ${record.queriesFailed.length} failed`, `Indexed ${checkSources.length} sources`]
+        });
+        logOperator(
+          phase,
+          'verification round complete',
+          `${record.queriesRun.length} searches run${record.queriesFailed.length ? `, ${record.queriesFailed.length} FAILED` : ''}`,
+          `actual cost ${formatUsd(record.actualUsd)} (estimate ${estimate.estimateUsd === null ? 'unknown' : formatUsd(estimate.estimateUsd)}); run cost now ${formatUsd(usageAfter.costUsd)}`,
+          record.queriesFailed.length ? 'warning' : 'success'
+        );
+        return 'continue';
       };
 
       let roundSearches: PlannedSearch[] = sectors as PlannedSearch[];
@@ -3527,6 +3837,9 @@ export const useOverseer = () => {
           );
         }
 
+        // H + gates: pool this round's unconfirmed facts; the Overseer, then the user, decide on the searches.
+        const checkpointOutcome = await runVerificationCheckpoint(round, `round ${round}`, roundQueries, roundSources);
+
         const metrics = recordExhaustionRound(exhaustionTracker, `round_${round}`, roundQueries, roundSources);
         logOperator(
           `PHASE 2: ROUND METRICS (ROUND ${round}/${maxRounds})`,
@@ -3549,6 +3862,12 @@ export const useOverseer = () => {
           status: "running"
         });
         updateSnapshot({ preferredHitRate: clamp01(preferredHitRate) });
+
+        if (checkpointOutcome === 'stop') {
+          loopStopReason = `verification checkpoint: ${stopState.stop ? STOP_REASON_TEXT[stopState.stop.kind] : 'stopped'}; going straight to the report`;
+          loopStopRound = round;
+          break;
+        }
 
         // --- PHASE 3: RED TEAM (after every round) ---
         updateAgent(overseerId, { status: AgentStatus.ANALYZING });
@@ -3759,7 +4078,15 @@ export const useOverseer = () => {
           totalQueries: 0,
           latencyMs: 0
         };
-        if (!evidenceStatus.meetsAll) {
+        if (!evidenceStatus.meetsAll && stopState.stop) {
+          logOperator(
+            'PHASE 3C: EVIDENCE RECOVERY',
+            'evidence recovery searches NOT run',
+            'research was stopped at the verification checkpoint; going straight to the report',
+            `${STOP_REASON_TEXT[stopState.stop.kind]} | sources total ${evidenceStatus.totalSources}, authoritative ${evidenceStatus.authoritativeSources}`,
+            'warning'
+          );
+        } else if (!evidenceStatus.meetsAll) {
           logOperator(
             'PHASE 3C: EVIDENCE RECOVERY',
             EVIDENCE_RECOVERY_ERROR_TAXONOMY.threshold_unmet.summary,
@@ -3986,7 +4313,7 @@ export const useOverseer = () => {
                 reasoning: [`Indexed ${result.sources.length} sources`, 'evidence recovery complete']
               });
               addLog(agentId, agentName, `Evidence recovery complete. Sources: ${result.sources.length}`, 'success');
-              pushFinding({ ...recoveryFinding, ...{ rawSources: result.sources } } as any);
+              pushFinding({ ...recoveryFinding, ...{ rawSources: result.sources, claims: result.claims, level1Text: result.level1Text } } as any);
               recoverySources.push(...result.sources.map(s => s.uri));
               evidenceRecoveryMetrics.sourcesRecovered += result.sources.length;
 
@@ -4057,6 +4384,11 @@ export const useOverseer = () => {
           attempted: false,
           success: true
         };
+      }
+
+      // Evidence-recovery agents pool their unconfirmed facts too: same two gates before any search.
+      if (!stopState.stop) {
+        await runVerificationCheckpoint(maxRounds + 1, 'evidence recovery');
       }
 
       if (selectedVerticalIds.includes('individual')) {
@@ -4223,7 +4555,8 @@ export const useOverseer = () => {
       const synthesisFindings = ledgerSummary
         ? [{ source: 'Claim Ledger (run-wide claim check)', content: ledgerSummary, confidence: 1 }, ...findingsRef.current]
         : findingsRef.current;
-      const finalReportData = await runSafely(synthesizeGrandReport(
+      let synthesisInfo: SynthesisInfo | null = null;
+      const finalReportData = await runSafely((synthesizeGrandReport as typeof synthesizeGrandReportOpenAI)(
         topic,
         synthesisFindings,
         preferredSources,
@@ -4237,6 +4570,11 @@ export const useOverseer = () => {
           timeSensitive: understanding.timeSensitive,
           ambiguityNote: understanding.ambiguityNote,
           addressLike
+        },
+        {
+          // Evidence longer than the writer's input limit is condensed in parts, never truncated.
+          log: (message, level) => logOperator('PHASE 4: SYNTHESIS', 'fit all evidence into the writer', message, undefined, level === 'error' ? 'error' : level === 'warning' ? 'warning' : 'info'),
+          onInfo: (info) => { synthesisInfo = info; }
         }
       ));
       const rawText = (finalReportData as any)?.__rawText;
@@ -4459,6 +4797,18 @@ export const useOverseer = () => {
           ...reportCandidate,
           sections
         };
+      }
+
+      // Always in the report, never left to the writer: what each verification checkpoint decided and
+      // why (Overseer's reason, the user's decision or the timeout, costs, facts left unverified),
+      // and how the evidence reached the writer when it did not fit in one request.
+      const processSections: ReportSection[] = [];
+      if (checkpointRecords.length > 0) processSections.push(checkpointReportSection(checkpointRecords));
+      const usedSynthesisInfo = synthesisInfo as SynthesisInfo | null;
+      if (usedSynthesisInfo && (usedSynthesisInfo.chunked || usedSynthesisInfo.lostParts.length > 0)) processSections.push(synthesisReportSection(usedSynthesisInfo));
+      if (processSections.length > 0) {
+        sections = [...sections, ...processSections];
+        reportCandidate = { ...reportCandidate, sections };
       }
 
       const sourceMap = new Map((allRawSources as NormalizedSource[]).map(source => [source.uri, source]));
@@ -4818,6 +5168,8 @@ export const useOverseer = () => {
     operatorExplainability,
     operatorTuning,
     updateOperatorTuningLive,
-    sourceLearningUpdate
+    sourceLearningUpdate,
+    checkpoint,
+    resolveCheckpoint
   };
 };

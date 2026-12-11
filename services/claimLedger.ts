@@ -444,6 +444,21 @@ export type SubjectGroup = {
 
 type SubjectRoot = { key: string; tokens: string[]; subject: string };
 
+/** (H) One pooled check request of a round: a subject and the facts still to find for it. */
+export type CheckRequest = {
+  id: string;
+  /** subject-word key of its group (F) */
+  key: string;
+  subject: string;
+  /** every distinct entity among its claims, as the claims name it */
+  entities: string[];
+  /** what to find: each claim's extra subject words and attribute (never a value) */
+  labels: string[];
+  /** the neutral query F would run for it: subject + labels */
+  query: string;
+  claims: Claim[];
+};
+
 /**
  * Group claims for neutral search by subject words: an entity joins the group of the most specific
  * other subject whose words it contains ("COP31 location" and "COP31 summit" join "COP31"), and so
@@ -780,6 +795,70 @@ export class ClaimLedger {
       this.subjectRoots.set(group.key, { key: group.key, tokens: group.key.split(" "), subject: group.subject });
     }
     return this.shareGroupSearch(`subject:${group.key}`, group.subject, group.claims.map((c) => subjectLabel(group, c)), fn);
+  }
+
+  private checkRequestCounter = 0;
+
+  /**
+   * (H) The round's pooled check requests: every agent's unconfirmed facts grouped once by subject
+   * words (F), one request per subject naming each fact not yet searched for it this run. Nothing
+   * is searched here. Facts an earlier search of this run already covers are returned as
+   * `alreadyCovered` (they need no new search).
+   */
+  poolCheckRequests(claims: Claim[]): { requests: CheckRequest[]; alreadyCovered: Array<{ claim: Claim; query: string }> } {
+    const requests: CheckRequest[] = [];
+    const alreadyCovered: Array<{ claim: Claim; query: string }> = [];
+    for (const group of this.groupForNeutralSearch(claims)) {
+      const existing = this.groupSearches.get(`subject:${group.key}`) || [];
+      const labels: string[] = [];
+      const missingClaims: Claim[] = [];
+      const reusedQueries = new Set<string>();
+      for (const claim of group.claims) {
+        const label = subjectLabel(group, claim);
+        const hit = existing.find((e) => e.attributes.has(norm(label)));
+        if (hit) {
+          alreadyCovered.push({ claim, query: hit.query });
+          reusedQueries.add(hit.query);
+          continue;
+        }
+        missingClaims.push(claim);
+        if (!labels.some((l) => norm(l) === norm(label))) labels.push(label);
+      }
+      this.stats.neutralSearchesReused += reusedQueries.size;
+      if (missingClaims.length === 0) continue;
+      this.checkRequestCounter += 1;
+      requests.push({
+        id: `k${this.checkRequestCounter}`,
+        key: group.key,
+        subject: group.subject,
+        entities: Array.from(new Set(missingClaims.map((c) => c.entity))),
+        labels,
+        query: `${group.subject} ${labels.join(", ")}`.replace(/\s+/g, " ").trim(),
+        claims: missingClaims
+      });
+    }
+    return { requests, alreadyCovered };
+  }
+
+  /** (H) A pooled search was launched for these requests: later rounds reuse it instead of searching again. */
+  recordPooledSearch(requests: CheckRequest[], query: string, promise: Promise<unknown>) {
+    this.stats.neutralSearches += 1;
+    for (const request of requests) {
+      if (!this.subjectRoots.has(request.key) && !request.key.startsWith("=")) {
+        this.subjectRoots.set(request.key, { key: request.key, tokens: request.key.split(" "), subject: request.subject });
+      }
+      const existing = this.groupSearches.get(`subject:${request.key}`) || [];
+      existing.push({ attributes: new Set(request.labels.map(norm)), query, promise });
+      this.groupSearches.set(`subject:${request.key}`, existing);
+    }
+  }
+
+  /** Add a note to a claim's check result (shown on its line in the report's claim ledger). */
+  annotate(claims: Claim[], note: string) {
+    for (const claim of claims) {
+      if ((claim.checkNote || "").includes(note)) continue;
+      claim.checkNote = claim.checkNote ? `${claim.checkNote}; ${note}` : note;
+    }
   }
 
   /**

@@ -77,7 +77,11 @@ const snap = getUsageSnapshot();
 // luna: 800k*0.10 + 200k*0.01 + 100k*0.50 = 0.08 + 0.002 + 0.05 = 0.132 ; 2 searches * $0.01 = 0.02
 // sol: 10k*2 + 1k*10 = 0.02 + 0.01 = 0.03
 assert.equal(snap.webSearchCalls, 2);
-assert.ok(Math.abs(snap.tokenCostUsd - 0.162) < 1e-9, `token cost ${snap.tokenCostUsd}`);
+// the luna call has 1M input tokens (over 272k), so it is billed at long-context rates:
+// 2x input and cached input, 1.5x output = 0.16 + 0.004 + 0.075 = 0.239 (0.107 more than 0.132)
+assert.ok(Math.abs(snap.tokenCostUsd - 0.269) < 1e-9, `token cost ${snap.tokenCostUsd}`);
+assert.equal(snap.longContextCalls, 1);
+assert.ok(Math.abs(snap.longContextExtraUsd - 0.107) < 1e-9, `long-context extra ${snap.longContextExtraUsd}`);
 assert.ok(Math.abs(snap.webSearchCostUsd - 0.02) < 1e-9);
 assert.equal(snap.calls, 3);
 assert.deepEqual(snap.unpricedModels, ["openai:mystery-model"]);

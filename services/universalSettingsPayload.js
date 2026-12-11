@@ -175,6 +175,9 @@ export const sanitizeRunConfig = (rawRunConfig, defaults) => {
   const earlyStopNewDomains = Math.max(0, Math.floor(toNumber(base.earlyStopNewDomains, fallback.earlyStopNewDomains || 0)));
   const earlyStopNewSources = Math.max(0, Math.floor(toNumber(base.earlyStopNewSources, fallback.earlyStopNewSources || 0)));
   const estimatedCallLatencyMs = Math.max(500, Math.floor(toNumber(base.estimatedCallLatencyMs, fallback.estimatedCallLatencyMs || 0)));
+  // Seconds the verification checkpoint dialog waits for an answer (default 120, at least 1).
+  const rawCountdown = toNumber(base.checkpointCountdownSeconds, toNumber(fallback.checkpointCountdownSeconds, 120));
+  const checkpointCountdownSeconds = rawCountdown >= 1 ? Math.floor(rawCountdown) : 120;
 
   const normalizePriorityWeights = (raw, defaults) => {
     const rawWeights = isPlainObject(raw) ? raw : {};
@@ -213,6 +216,7 @@ export const sanitizeRunConfig = (rawRunConfig, defaults) => {
     earlyStopNoveltyRatio,
     earlyStopNewDomains,
     earlyStopNewSources,
+    checkpointCountdownSeconds,
     estimatedCallLatencyMs,
     priorityWeights
   };

@@ -807,6 +807,44 @@ export type RunConfig = {
   earlyStopNewSources: number;
   estimatedCallLatencyMs?: number;
   priorityWeights?: PriorityWeights;
+  /** Seconds the verification checkpoint dialog waits for an answer before the run stops and writes the report (default 120). */
+  checkpointCountdownSeconds?: number;
+};
+
+export type CheckpointDecision = 'approve' | 'stop' | 'timeout';
+
+/** What the verification checkpoint dialog (gate 2) shows while the run is paused. */
+export type VerificationCheckpointPrompt = {
+  id: string;
+  round: number;
+  question: string;
+  /** very high level: what is verified so far / what is lacking */
+  verifiedSummary: string;
+  lackingSummary: string;
+  /** the Overseer's reasoning for another round */
+  reasoning: string;
+  /** set when the Overseer's judgement call failed and the unoptimised checks are shown */
+  overseerError?: string;
+  counts: {
+    claims: number;
+    facts: number;
+    confirmedFacts: number;
+    unconfirmedFacts: number;
+    views: number;
+    disputedGroups: number;
+    pooledFacts: number;
+    requests: number;
+  };
+  /** the optimised searches the round would run */
+  queries: string[];
+  skipped: Array<{ what: string; reason: string }>;
+  costSoFarUsd: number;
+  /** null when this run has no measured search cost yet */
+  estimateUsd: number | null;
+  estimateBasis: string;
+  countdownSeconds: number;
+  /** epoch ms at which no answer means stop and write the report */
+  deadlineAt: number;
 };
 
 export type MethodPriorityWeights = {
