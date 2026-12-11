@@ -809,6 +809,8 @@ export type RunConfig = {
   priorityWeights?: PriorityWeights;
   /** Seconds the verification checkpoint dialog waits for an answer before the run stops and writes the report (default 120). */
   checkpointCountdownSeconds?: number;
+  /** "Always ask me": show the verification checkpoint dialog even when the Overseer says another round is not worth it (default off). */
+  checkpointAlwaysAsk?: boolean;
 };
 
 export type CheckpointDecision = 'approve' | 'stop' | 'timeout';
@@ -843,6 +845,8 @@ export type VerificationCheckpointPrompt = {
   estimateUsd: number | null;
   estimateBasis: string;
   countdownSeconds: number;
+  /** the Overseer judged the round NOT worth it; the dialog is shown because "Always ask me" is on */
+  overseerSaysNo?: boolean;
   /** epoch ms at which no answer means stop and write the report */
   deadlineAt: number;
 };

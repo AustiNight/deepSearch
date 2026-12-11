@@ -1,9 +1,10 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
+import { plural } from '../services/plural';
 import { RunError, Agent, AgentStatus, AgentType, LogEntry, FinalReport, Finding, Skill, LLMProvider, ExhaustionMetrics, ModelOverrides, ModelRole, NormalizedSource, PrimaryRecordCoverage, Jurisdiction, SourceTaxonomy, RunConfig, RunMetrics, EvidenceRecoveryMetrics, ConfidenceQualityMetrics, ParcelResolutionMetrics, ReportSection, EvidenceGateDecision, DataGap, OpenDatasetMetadata, PriorityWeights, OperatorTuning, OperatorSnapshot, OperatorPhaseCard, OperatorExplainabilityEvent, SourceLearningStats, CheckpointDecision, VerificationCheckpointPrompt } from '../types';
 import { initializeGemini, generateSectorAnalysis as generateSectorAnalysisGemini, performDeepResearch as performDeepResearchGemini, critiqueAndFindGaps as critiqueAndFindGapsGemini, synthesizeGrandReport as synthesizeGrandReportGemini, extractResearchMethods as extractResearchMethodsGemini, validateReport as validateReportGemini, proposeTaxonomyGrowth as proposeTaxonomyGrowthGemini, classifyResearchVertical as classifyResearchVerticalGemini, planOpenDataSources as planOpenDataSourcesGemini } from '../services/geminiService';
 import { initializeOpenAI, generateSectorAnalysis as generateSectorAnalysisOpenAI, performDeepResearch as performDeepResearchOpenAI, critiqueAndFindGaps as critiqueAndFindGapsOpenAI, synthesizeGrandReport as synthesizeGrandReportOpenAI, extractResearchMethods as extractResearchMethodsOpenAI, validateReport as validateReportOpenAI, proposeTaxonomyGrowth as proposeTaxonomyGrowthOpenAI, classifyResearchVertical as classifyResearchVerticalOpenAI, planOpenDataSources as planOpenDataSourcesOpenAI, judgeVerificationRound, runVerificationSearch, renderPooledResearchText } from '../services/openaiService';
 import { buildCheckPool, buildCheckpointPrompt, buildOverseerPrompt, checkpointReportSection, claimLabel, describeCheckpoint, estimateRoundCost, ledgerCounts, parseOverseerVerdict, resolveCountdownSeconds, STOP_REASON_TEXT, verdictFromFailure, type CheckpointRecord, type OverseerVerdict } from '../services/verificationCheckpoint';
-import { synthesisReportSection, type SynthesisInfo } from '../services/synthesisChunks';
+import { synthesisReportSection, partsReadReportSection, type SynthesisInfo, type PartsReadInfo } from '../services/synthesisChunks';
 import { formatUsd } from '../services/usageLedger';
 import { buildReportFromRawText, coerceReportData, looksLikeJsonText } from '../services/reportFormatter';
 import { buildEvidenceGateReasons, classifySourceType, evaluateEvidence, scoreAuthority } from '../services/evidenceGating';
@@ -2460,10 +2461,10 @@ export const useOverseer = () => {
         failedAgentIds.set(agentId, cause);
         agentOutcomes.failed += 1;
         updateAgent(agentId, { status: AgentStatus.FAILED, reasoning: [`Search failed: ${cause}`] });
-        addLog(agentId, agentName, `FAILED: ${errors.length} search call(s) failed and no sources were found. Cause: ${cause}`, 'error');
+        addLog(agentId, agentName, `FAILED: ${errors.length} search ${plural(errors.length, 'call')} failed and no sources were found. Cause: ${cause}`, 'error');
         result.failed = true;
       } else if (errors.length > 0) {
-        addLog(agentId, agentName, `${errors.length} of ${result.totalSearches ?? '?'} search calls failed; continuing with ${result.sources.length} sources from the rest. Last error: ${errors[errors.length - 1]}`, 'warning');
+        addLog(agentId, agentName, `${errors.length} of ${result.totalSearches ?? '?'} search ${plural(result.totalSearches ?? '?', 'call')} failed; continuing with ${result.sources.length} ${plural(result.sources.length, 'source')} from the rest. Last error: ${errors[errors.length - 1]}`, 'warning');
       }
       const elapsed = Date.now() - startedAt;
       if (Number.isFinite(elapsed) && elapsed > 0) {
@@ -2705,7 +2706,7 @@ export const useOverseer = () => {
           logOperator(
             'PHASE 0B: GENERAL DISCOVERY',
             'reduce classification uncertainty',
-            `spawn ${discoveryQueries.length} scouts`,
+            `spawn ${discoveryQueries.length} ${plural(discoveryQueries.length, 'scout')}`,
             `queries ${discoveryQueries.join(' | ')}`,
             'action'
           );
@@ -2743,7 +2744,7 @@ export const useOverseer = () => {
 
             updateAgent(agentId, {
               status: AgentStatus.COMPLETE,
-              reasoning: [`Indexed ${result.sources.length} sources`, `Data Volume: ${result.text.length} chars`]
+              reasoning: [`Indexed ${result.sources.length} ${plural(result.sources.length, 'source')}`, `Data Volume: ${result.text.length} chars`]
             });
             addLog(agentId, agent.name, `General Discovery Complete. Sources Vetted: ${result.sources.length}`, 'success');
             usedQueries.add(query);
@@ -3178,7 +3179,7 @@ export const useOverseer = () => {
         }
         logOperator(
           phaseLabel,
-          plannedCalls.length > 0 ? `query ${plannedCalls.length} free data source call(s)` : 'no free data source fits this question',
+          plannedCalls.length > 0 ? `query ${plannedCalls.length} free data source ${plural(plannedCalls.length, 'call')}` : 'no free data source fits this question',
           plannedCalls.map((c) => `${c.source} ${JSON.stringify(c.params)}`).join(' | ') || 'web search only',
           plannedCalls.map((c) => c.why).filter(Boolean).join(' | ') || undefined,
           'action'
@@ -3217,7 +3218,7 @@ export const useOverseer = () => {
         }
         const failed = odResults.filter((r) => r.error);
         if (failed.length > 0) {
-          logOperator(phaseLabel, `${failed.length} source(s) not available`, 'listed in the report', failed.map((r) => `${r.label}: ${r.error}`).join(' | '), 'warning');
+          logOperator(phaseLabel, `${failed.length} ${plural(failed.length, 'source')} not available`, 'listed in the report', failed.map((r) => `${r.label}: ${r.error}`).join(' | '), 'warning');
         }
       }
 
@@ -3374,7 +3375,7 @@ export const useOverseer = () => {
       if (sectors.length < minAgents) {
         logOperator(
           'PHASE 1: DIMENSIONAL MAPPING',
-          `planner wrote ${sectors.length} searches (Min Agents setting is ${minAgents})`,
+          `planner wrote ${sectors.length} ${plural(sectors.length, 'search')} (Min Agents setting is ${minAgents})`,
           'no template top-up: only planner-written searches run',
           undefined,
           'info'
@@ -3394,7 +3395,10 @@ export const useOverseer = () => {
       sectors.forEach((s: any) => usedQueries.add(s.initialQuery));
 
       // Everything the red team reads: every finding's full text (no truncation).
-      const buildCritiqueInput = () => findingsRef.current.map((f: any) => `AGENT: ${f.source}\n${f.content}`).join('\n\n');
+      // Every finding in full, one block each: the red team splits at these boundaries when the
+      // findings are longer than its model accepts in one request (never truncated).
+      const buildCritiqueBlocks = () => findingsRef.current.map((f: any) => ({ label: String(f.source || 'finding'), text: `AGENT: ${f.source}\n${f.content}` }));
+      const buildCritiqueInput = () => buildCritiqueBlocks().map((b) => b.text).join('\n\n');
 
       // --- PHASE 2: GAP-DRIVEN SEARCH ROUNDS ---
       // Round 1 runs the planner's searches. After every round the red team (Phase 3) reads the
@@ -3464,7 +3468,7 @@ export const useOverseer = () => {
             updateAgent(agentId, {
               status: AgentStatus.COMPLETE,
               findings: [newFinding],
-              reasoning: [`Indexed ${result.sources.length} sources`, `Data Volume: ${result.text.length} chars`]
+              reasoning: [`Indexed ${result.sources.length} ${plural(result.sources.length, 'source')}`, `Data Volume: ${result.text.length} chars`]
             });
             addLog(agentId, agent.name, `Search complete. Sources Vetted: ${result.sources.length}`, 'success');
           }
@@ -3485,6 +3489,8 @@ export const useOverseer = () => {
       const checkpointSeen = new Set<string>();
       const stopState: { stop: { kind: 'overseer_no' | 'stop' | 'timeout'; label: string } | null } = { stop: null };
       const countdownSeconds = resolveCountdownSeconds(runConfig?.checkpointCountdownSeconds);
+      // "Always ask me" (setting, default off): the gate 2 dialog is shown even when the Overseer says no.
+      const alwaysAsk = runConfig?.checkpointAlwaysAsk === true;
 
       // Agents' findings text shows each claim's status; refresh it when the pool changes statuses.
       const refreshPooledFindingTexts = () => {
@@ -3546,8 +3552,8 @@ export const useOverseer = () => {
         logOperator(
           phase,
           `pooled claim check: ${fresh.length} new claims from every agent`,
-          `${pool.toSearch.length} facts that answer the question are not confirmed on any page -> ${pool.requests.length} check requests (${distinctSubjects} distinct subjects grouped by subject words)`,
-          `${pool.confirmedOnRunPages.length} facts confirmed just now on other pages already fetched this run (${pool.pagesChecked} pages checked, no cost); ${pool.alreadyCovered.length} facts already covered by an earlier verification search; ${pool.background.length} background details left as not confirmed; ${pool.views.length} attributed views not shown on their page (views get no search). No agent launched a verification search of its own.`,
+          `${pool.toSearch.length} ${plural(pool.toSearch.length, 'fact')} that ${plural(pool.toSearch.length, 'answers', 'answer')} the question ${plural(pool.toSearch.length, 'is', 'are')} not confirmed on any page -> ${pool.requests.length} check ${plural(pool.requests.length, 'request')} (${distinctSubjects} distinct ${plural(distinctSubjects, 'subject')} grouped by subject words)`,
+          `${pool.confirmedOnRunPages.length} ${plural(pool.confirmedOnRunPages.length, 'fact')} confirmed just now on other pages already fetched this run (${pool.pagesChecked} ${plural(pool.pagesChecked, 'page')} checked, no cost); ${pool.alreadyCovered.length} ${plural(pool.alreadyCovered.length, 'fact')} already covered by an earlier verification search; ${pool.background.length} background ${plural(pool.background.length, 'detail')} left as not confirmed; ${pool.views.length} attributed ${plural(pool.views.length, 'view')} not shown on their page (views get no search). No agent launched a verification search of its own.`,
           'info'
         );
         if (pool.requests.length === 0) {
@@ -3594,7 +3600,7 @@ export const useOverseer = () => {
         logOperator(
           phase,
           'gate 1: ask the Overseer whether these checks are a good investment',
-          `${pool.requests.length} check requests sent with the ${counts.confirmedFacts} facts already confirmed`,
+          `${pool.requests.length} check ${plural(pool.requests.length, 'request')} sent with the ${counts.confirmedFacts} ${plural(counts.confirmedFacts, 'fact')} already confirmed`,
           pool.requests.map((r) => `[${r.id}] ${r.query}`).join(' | '),
           'action'
         );
@@ -3607,12 +3613,13 @@ export const useOverseer = () => {
               pool,
               ledger: claimLedger,
               costSoFarUsd: usageAtGate1.costUsd,
-              estimate: estimateRoundCost(pool.requests.length, usageAtGate1)
+              estimate: estimateRoundCost(pool.requests.length, usageAtGate1),
+              alwaysAsk
             }),
             modelOverrides,
             requestOptions
           ));
-          verdict = parseOverseerVerdict(raw, pool.requests);
+          verdict = parseOverseerVerdict(raw, pool.requests, { alwaysAsk });
         } catch (e: any) {
           if (e?.name === 'AbortError') throw e;
           verdict = verdictFromFailure(pool.requests, String(e?.message || e));
@@ -3630,12 +3637,22 @@ export const useOverseer = () => {
             verdict.error,
             'error'
           );
+        } else if (!verdict.worthIt && alwaysAsk) {
+          record.overseer = 'no';
+          record.askedAnyway = true;
+          logOperator(
+            phase,
+            'gate 1: the Overseer says another verification round is NOT worth its cost',
+            `"Always ask me" is on, so the decision goes to the user with ${verdict.queries.length} ${plural(verdict.queries.length, 'search')}${verdict.skipped.length ? `; ${verdict.skipped.length} left out` : ''}`,
+            `Overseer's reason: ${verdict.reasoning || '(none given)'} | searches: ${verdict.queries.map((q) => `"${q.query}"`).join(' ; ')}${verdict.skipped.length ? ` | left out: ${verdict.skipped.map((x) => `${x.request.subject} (${x.reason})`).join(' ; ')}` : ''}`,
+            'warning'
+          );
         } else if (!verdict.worthIt) {
           record.overseer = 'no';
           logOperator(
             phase,
             'gate 1: the Overseer says another verification round is NOT worth its cost',
-            `no verification searches; write the report now (${pool.toSearch.length} facts stay marked not confirmed)`,
+            `no verification searches; write the report now (${pool.toSearch.length} ${plural(pool.toSearch.length, 'fact')} ${plural(pool.toSearch.length, 'stays', 'stay')} marked not confirmed)`,
             `Overseer's reason: ${verdict.reasoning || '(none given)'}`,
             'warning'
           );
@@ -3644,7 +3661,7 @@ export const useOverseer = () => {
           logOperator(
             phase,
             'gate 1: the Overseer says another verification round may be worth it',
-            `${pool.requests.length} check requests optimised into ${verdict.queries.length} searches${verdict.skipped.length ? `; ${verdict.skipped.length} left out` : ''}${verdict.keptOriginal.length ? `; ${verdict.keptOriginal.length} it did not place keep their own query` : ''}`,
+            `${pool.requests.length} check ${plural(pool.requests.length, 'request')} optimised into ${verdict.queries.length} ${plural(verdict.queries.length, 'search')}${verdict.skipped.length ? `; ${verdict.skipped.length} left out` : ''}${verdict.keptOriginal.length ? `; ${verdict.keptOriginal.length} it did not place keep their own query` : ''}`,
             `Overseer's reason: ${verdict.reasoning || '(none given)'} | searches: ${verdict.queries.map((q) => `"${q.query}"`).join(' ; ')}${verdict.skipped.length ? ` | left out: ${verdict.skipped.map((x) => `${x.request.subject} (${x.reason})`).join(' ; ')}` : ''}`,
             'info'
           );
@@ -3686,13 +3703,13 @@ export const useOverseer = () => {
           logOperator(
             phase,
             decision === 'stop' ? 'gate 2: the user chose "Stop — write report"' : `gate 2: no answer in ${countdownSeconds}s`,
-            `no verification searches; write the report now (${pool.toSearch.length} facts stay marked not confirmed)`,
+            `no verification searches; write the report now (${pool.toSearch.length} ${plural(pool.toSearch.length, 'fact')} ${plural(pool.toSearch.length, 'stays', 'stay')} marked not confirmed)`,
             STOP_REASON_TEXT[decision],
             'warning'
           );
           return finishStop(decision);
         }
-        logOperator(phase, 'gate 2: the user approved the round', `run ${verdict.queries.length} verification searches`, undefined, 'success');
+        logOperator(phase, 'gate 2: the user approved the round', `run ${verdict.queries.length} verification ${plural(verdict.queries.length, 'search')}`, undefined, 'success');
 
         verdict.skipped.forEach((entry) => {
           const reason = `left out of the verification round by the Overseer: ${entry.reason}`;
@@ -3755,12 +3772,12 @@ export const useOverseer = () => {
         pushFinding({ source: record.label, content: describeCheckpoint(record), confidence: 1, rawSources: [] } as any);
         updateAgent(agentId, {
           status: AgentStatus.COMPLETE,
-          reasoning: [`${record.queriesRun.length} searches run, ${record.queriesFailed.length} failed`, `Indexed ${checkSources.length} sources`]
+          reasoning: [`${record.queriesRun.length} ${plural(record.queriesRun.length, 'search')} run, ${record.queriesFailed.length} failed`, `Indexed ${checkSources.length} ${plural(checkSources.length, 'source')}`]
         });
         logOperator(
           phase,
           'verification round complete',
-          `${record.queriesRun.length} searches run${record.queriesFailed.length ? `, ${record.queriesFailed.length} FAILED` : ''}`,
+          `${record.queriesRun.length} ${plural(record.queriesRun.length, 'search')} run${record.queriesFailed.length ? `, ${record.queriesFailed.length} FAILED` : ''}`,
           `actual cost ${formatUsd(record.actualUsd)} (estimate ${estimate.estimateUsd === null ? 'unknown' : formatUsd(estimate.estimateUsd)}); run cost now ${formatUsd(usageAfter.costUsd)}`,
           record.queriesFailed.length ? 'warning' : 'success'
         );
@@ -3772,6 +3789,8 @@ export const useOverseer = () => {
       let loopStopReason: string | null = null;
       let loopStopRound: number | null = null;
       const critiqueRounds: Array<{ round: number; gapAnalysis: string; gaps: number }> = [];
+      // How the red team read the findings in each round where they did not fit in one request.
+      const critiquePartsInfos: PartsReadInfo[] = [];
 
       for (let round = 1; round <= maxRounds; round += 1) {
         ensureActive();
@@ -3787,14 +3806,14 @@ export const useOverseer = () => {
         logOperator(
           phaseLabel,
           round === 1 ? 'run planner searches' : 'run red-team gap searches',
-          `spawn ${roundSearches.length} agents`,
+          `spawn ${roundSearches.length} ${plural(roundSearches.length, 'agent')}`,
           `queries ${roundSearches.map(s => s.initialQuery).join(' | ')}`,
           'action'
         );
         await runSearchRound(phaseLabel, roundSearches, roundQueries, roundSources);
         if (agentOutcomes.ran > 0 && agentOutcomes.failed === agentOutcomes.ran) {
           const summary = summarizeFailures(getUsageSnapshot());
-          failureContext = `all ${agentOutcomes.ran} research agents failed`;
+          failureContext = `all ${agentOutcomes.ran} research ${plural(agentOutcomes.ran, 'agent')} failed`;
           throw new Error(summary?.message || 'every search call failed');
         }
 
@@ -3820,7 +3839,7 @@ export const useOverseer = () => {
           logOperator(
             laneLabel,
             'backfill missing source classes',
-            `spawn ${verificationQueriesToRun.length} agents`,
+            `spawn ${verificationQueriesToRun.length} ${plural(verificationQueriesToRun.length, 'agent')}`,
             `missing ${individualCoverageBeforeVerification?.missing.join(', ')} | queries ${verificationQueriesToRun.join(' | ')}`,
             'action'
           );
@@ -3877,13 +3896,29 @@ export const useOverseer = () => {
           researchContextText,
           `Searches already run (do not repeat them): ${Array.from(usedQueries).join(' | ') || 'none'}`
         ].join('\n');
-        const critique = await runSafely(critiqueAndFindGaps(
-          topic,
-          buildCritiqueInput(),
-          critiqueContext,
-          modelOverrides,
-          requestOptions
-        ));
+        const critique = await runSafely(provider === 'openai'
+          ? critiqueAndFindGapsOpenAI(
+            topic,
+            buildCritiqueBlocks(),
+            critiqueContext,
+            modelOverrides,
+            requestOptions,
+            {
+              // Findings longer than the critic's input limit are read in parts, never truncated.
+              log: (message, level) => logOperator(redTeamLabel, 'read every finding of the run', message, undefined, level === 'error' ? 'error' : level === 'warning' ? 'warning' : 'info')
+            }
+          )
+          : critiqueAndFindGaps(
+            topic,
+            buildCritiqueInput(),
+            critiqueContext,
+            modelOverrides,
+            requestOptions
+          ));
+        const critiqueParts = (critique as any)?.partsInfo as PartsReadInfo | undefined;
+        if (critiqueParts && (critiqueParts.chunked || critiqueParts.lostParts.length > 0)) {
+          critiquePartsInfos.push({ ...critiqueParts, what: `red-team critique after round ${round}` });
+        }
         if (critique?.error) {
           logOperator(redTeamLabel, 'red-team call failed', 'no gap searches this round', String(critique.error), 'error');
         }
@@ -3897,8 +3932,8 @@ export const useOverseer = () => {
         }
         logOperator(
           redTeamLabel,
-          `${gaps.length} gap(s) found`,
-          round < maxRounds ? `run ${gaps.length} gap searches in round ${round + 1}` : 'Max Rounds reached',
+          `${gaps.length} ${plural(gaps.length, 'gap')} found`,
+          round < maxRounds ? `run ${gaps.length} gap ${plural(gaps.length, 'search')} in round ${round + 1}` : 'Max Rounds reached',
           `${String(critique?.gapAnalysis || '')} | ${gaps.map(g => `${g.name}: ${g.query}`).join(' | ')}`,
           'warning'
         );
@@ -3906,7 +3941,7 @@ export const useOverseer = () => {
           unsearchedGaps = gaps;
           logOperator(
             redTeamLabel,
-            `${gaps.length} gap(s) NOT searched: Max Rounds setting (${maxRounds}) reached`,
+            `${gaps.length} ${plural(gaps.length, 'gap')} NOT searched: Max Rounds setting (${maxRounds}) reached`,
             'listed in the report as open gaps; raise Max Rounds to search them',
             gaps.map(g => g.query).join(' | '),
             'warning'
@@ -3971,7 +4006,7 @@ export const useOverseer = () => {
               logOperator(
                 'PHASE 3C: OPEN DATA PRIME',
                 'seeded dataset index',
-                `discovered ${(primeResult as any).datasetsDiscovered} dataset(s)`,
+                `discovered ${(primeResult as any).datasetsDiscovered} ${plural((primeResult as any).datasetsDiscovered, 'dataset')}`,
                 Array.isArray((primeResult as any).primedPortals)
                   ? (primeResult as any).primedPortals.slice(0, 3).join(' | ')
                   : undefined,
@@ -4041,7 +4076,7 @@ export const useOverseer = () => {
               successfulFindings.forEach((findingPayload: any) => {
                 const finding: Finding = {
                   source: 'Open Data Parcel Resolution',
-                  content: `Portal ${findingPayload.portalUrl} resolved parcel reference ${findingPayload.parcelId || 'unknown'} using ${findingPayload.method || 'open_data'} workflow across ${findingPayload.datasetCount || 0} dataset(s).`,
+                  content: `Portal ${findingPayload.portalUrl} resolved parcel reference ${findingPayload.parcelId || 'unknown'} using ${findingPayload.method || 'open_data'} workflow across ${findingPayload.datasetCount || 0} ${plural(findingPayload.datasetCount || 0, 'dataset')}.`,
                   confidence: 0.88,
                   url: findingPayload.sources.map((source: NormalizedSource) => source.uri).join(', ')
                 };
@@ -4054,7 +4089,7 @@ export const useOverseer = () => {
               logOperator(
                 'PHASE 3C: OPEN DATA PARCEL',
                 'parcel evidence recovered',
-                `capture ${totalSources} source(s) from ${successfulFindings.length} portal(s)`,
+                `capture ${totalSources} ${plural(totalSources, 'source')} from ${successfulFindings.length} ${plural(successfulFindings.length, 'portal')}`,
                 successfulFindings.slice(0, 3).map((entry: any) => entry.portalUrl).join(' | '),
                 'success'
               );
@@ -4310,7 +4345,7 @@ export const useOverseer = () => {
               updateAgent(agentId, {
                 status: AgentStatus.COMPLETE,
                 findings: [recoveryFinding],
-                reasoning: [`Indexed ${result.sources.length} sources`, 'evidence recovery complete']
+                reasoning: [`Indexed ${result.sources.length} ${plural(result.sources.length, 'source')}`, 'evidence recovery complete']
               });
               addLog(agentId, agentName, `Evidence recovery complete. Sources: ${result.sources.length}`, 'success');
               pushFinding({ ...recoveryFinding, ...{ rawSources: result.sources, claims: result.claims, level1Text: result.level1Text } } as any);
@@ -4465,7 +4500,7 @@ export const useOverseer = () => {
             logOperator(
               'PHASE 4: EVIDENCE',
               'recovered fallback allowed sources',
-              `recovered ${fallbackCompliance.allowedSources.length} sources`,
+              `recovered ${fallbackCompliance.allowedSources.length} ${plural(fallbackCompliance.allowedSources.length, 'source')}`,
               fallbackCompliance.allowedSources.slice(0, 3).map((source) => source.uri).join(' | '),
               'warning'
             );
@@ -4476,7 +4511,7 @@ export const useOverseer = () => {
         logOperator(
           'PHASE 4: COMPLIANCE',
           'blocked disallowed sources',
-          `blocked ${complianceResult.blockedSources.length} sources`,
+          `blocked ${complianceResult.blockedSources.length} ${plural(complianceResult.blockedSources.length, 'source')}`,
           complianceResult.blockedSources.slice(0, 3).map((entry) => entry.domain).join(', '),
           'warning'
         );
@@ -4539,8 +4574,8 @@ export const useOverseer = () => {
       logOperator(
         'PHASE 4: CLAIM LEDGER',
         'claims checked against their cited pages',
-        `${claimLedger.all().length} claims: ${claimLedger.stats.confirmed} confirmed on the page (${claimLedger.stats.confirmedBySentence} by the quoted source sentence), ${claimLedger.stats.unconfirmed} not confirmed, ${claimLedger.disputed().length} disputed groups; ${claimLedger.stats.attributedViews} attributed views (${claimLedger.stats.viewsShownOnPage} shown on the cited page; views get no search)`,
-        `pages read ${claimLedger.stats.pagesFetched}, unreadable ${claimLedger.stats.pagesFailed}; PDFs: ${claimLedger.stats.pdfsRead} read in full, ${claimLedger.stats.pdfsPartlyRead} partly read, ${claimLedger.stats.pdfsUnreadable} unreadable, ${claimLedger.stats.pdfPagesRead} PDF pages read, ${claimLedger.stats.confirmedFromPdf} claims confirmed from PDF text; ${claimLedger.stats.confirmedOnRunPage} facts confirmed on another page already fetched this run (no search); neutral searches ${claimLedger.stats.neutralSearches} (shared ${claimLedger.stats.neutralSearchesReused} times; ${claimLedger.stats.neutralSubjectsMerged} subjects merged into a shorter subject's search)`,
+        `${claimLedger.all().length} ${plural(claimLedger.all().length, 'claim')}: ${claimLedger.stats.confirmed} confirmed on the page (${claimLedger.stats.confirmedBySentence} by the quoted source sentence), ${claimLedger.stats.unconfirmed} not confirmed, ${claimLedger.disputed().length} disputed ${plural(claimLedger.disputed().length, 'group')}; ${claimLedger.stats.attributedViews} attributed ${plural(claimLedger.stats.attributedViews, 'view')} (${claimLedger.stats.viewsShownOnPage} shown on the cited page; views get no search)`,
+        `pages read ${claimLedger.stats.pagesFetched}, unreadable ${claimLedger.stats.pagesFailed}; PDFs: ${claimLedger.stats.pdfsRead} read in full, ${claimLedger.stats.pdfsPartlyRead} partly read, ${claimLedger.stats.pdfsUnreadable} unreadable, ${claimLedger.stats.pdfPagesRead} PDF ${plural(claimLedger.stats.pdfPagesRead, 'page')} read, ${claimLedger.stats.confirmedFromPdf} ${plural(claimLedger.stats.confirmedFromPdf, 'claim')} confirmed from PDF text; ${claimLedger.stats.confirmedOnRunPage} ${plural(claimLedger.stats.confirmedOnRunPage, 'fact')} confirmed on another page already fetched this run (no search); neutral searches ${claimLedger.stats.neutralSearches} (shared ${claimLedger.stats.neutralSearchesReused} times; ${claimLedger.stats.neutralSubjectsMerged} ${plural(claimLedger.stats.neutralSubjectsMerged, 'subject')} merged into a shorter subject's search)`,
         claimLedger.disputed().length > 0 ? 'warning' : 'info'
       );
       claimLedger.pdfReports().filter((pdf) => pdf.status !== 'read').forEach((pdf) => {
@@ -4691,7 +4726,7 @@ export const useOverseer = () => {
         logOperator(
           'PHASE 4: SOURCE FILTER',
           'remove non-grounded links',
-          `filtered ${filteredOutCount} sources`,
+          `filtered ${filteredOutCount} ${plural(filteredOutCount, 'source')}`,
           'bibliography pruned',
           'warning'
         );
@@ -4700,7 +4735,7 @@ export const useOverseer = () => {
         logOperator(
           'PHASE 4: SOURCE FILTER',
           'canonical source matches applied',
-          `remapped ${canonicalMatchedCount} source link(s)`,
+          `remapped ${canonicalMatchedCount} source ${plural(canonicalMatchedCount, 'link')}`,
           undefined,
           'info'
         );
@@ -4805,6 +4840,7 @@ export const useOverseer = () => {
       const processSections: ReportSection[] = [];
       if (checkpointRecords.length > 0) processSections.push(checkpointReportSection(checkpointRecords));
       const usedSynthesisInfo = synthesisInfo as SynthesisInfo | null;
+      if (critiquePartsInfos.length > 0) processSections.push(partsReadReportSection(critiquePartsInfos));
       if (usedSynthesisInfo && (usedSynthesisInfo.chunked || usedSynthesisInfo.lostParts.length > 0)) processSections.push(synthesisReportSection(usedSynthesisInfo));
       if (processSections.length > 0) {
         sections = [...sections, ...processSections];
@@ -5094,7 +5130,7 @@ export const useOverseer = () => {
       const usageFailures = summarizeFailures(finalUsage);
       if (usageFailures && isActive()) {
         setRunError({
-          message: `${usageFailures.count} AI/search call(s) failed during this run; the report was built from the calls that succeeded. Last error: ${usageFailures.message}`,
+          message: `${usageFailures.count} AI/search ${plural(usageFailures.count, 'call')} failed during this run; the report was built from the calls that succeeded. Last error: ${usageFailures.message}`,
           kind: usageFailures.kind,
           stage: 'during research',
           topic,

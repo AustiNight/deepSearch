@@ -184,6 +184,7 @@ const DEFAULT_RUN_CONFIG: RunConfig = {
   earlyStopNewSources: ENV_EARLY_STOP_NEW_SOURCES,
   estimatedCallLatencyMs: ENV_ESTIMATED_CALL_LATENCY_MS,
   checkpointCountdownSeconds: DEFAULT_CHECKPOINT_COUNTDOWN_SECONDS,
+  checkpointAlwaysAsk: false,
   priorityWeights: clonePriorityWeights()
 };
 
@@ -570,6 +571,7 @@ const App: React.FC = () => {
         const checkpointCountdownSeconds = resolveCountdownSeconds(parsed?.checkpointCountdownSeconds);
         resolvedRunConfig = {
           checkpointCountdownSeconds,
+          checkpointAlwaysAsk: parsed?.checkpointAlwaysAsk === true,
           minAgents,
           maxAgents: Math.max(minAgents, maxAgents),
           maxMethodAgents,
@@ -666,6 +668,7 @@ const App: React.FC = () => {
     const checkpointCountdownSeconds = resolveCountdownSeconds(draftRunConfig.checkpointCountdownSeconds);
     const nextRunConfig = {
       checkpointCountdownSeconds,
+      checkpointAlwaysAsk: draftRunConfig.checkpointAlwaysAsk === true,
       minAgents,
       maxAgents,
       maxMethodAgents,
@@ -1580,9 +1583,24 @@ const App: React.FC = () => {
                       className="w-full bg-black border border-gray-700 rounded p-2 text-xs focus:border-cyber-green outline-none transition-colors font-mono text-cyber-green"
                     />
                   </div>
+                  <div className="flex items-end pb-2">
+                    <label className="flex items-center gap-2 text-xs font-mono text-gray-400" htmlFor="checkpoint-always-ask">
+                      <input
+                        id="checkpoint-always-ask"
+                        data-testid="checkpoint-always-ask-setting"
+                        type="checkbox"
+                        checked={draftRunConfig.checkpointAlwaysAsk === true}
+                        onChange={(e) => setDraftRunConfig(prev => ({ ...prev, checkpointAlwaysAsk: e.target.checked }))}
+                      />
+                      ALWAYS ASK ME
+                    </label>
+                  </div>
                 </div>
                 <p className="text-[10px] text-gray-500 mt-1">
                   After each research round the Overseer judges whether more verification searches are worth paying for. If it says yes, the run pauses and asks you, showing the cost so far and an estimate for the round. This is how long the dialog waits; with no answer the run stops and writes the report. Default 120.
+                </p>
+                <p className="text-[10px] text-gray-500 mt-1">
+                  Always ask me: when on, the run also pauses and asks you when the Overseer says another round is NOT worth it, showing its reasoning, the searches and the estimate; you decide every time. Off by default: an Overseer "no" then goes straight to the report.
                 </p>
                 <label className="block text-xs font-mono text-gray-400 mt-4 mb-2">EARLY STOP THRESHOLDS</label>
                 <div className="grid grid-cols-2 gap-2">

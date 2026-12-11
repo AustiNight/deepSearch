@@ -63,5 +63,9 @@ assert.ok(!('accessAllowlist' in payloadWithoutAllowlist));
 assert.equal(payload.runConfig.checkpointCountdownSeconds, 120);
 assert.equal(buildUniversalSettingsPayload({ provider: 'openai', runConfig: { ...runConfig, checkpointCountdownSeconds: 45 }, modelOverrides: {} }).runConfig.checkpointCountdownSeconds, 45);
 assert.equal(buildUniversalSettingsPayload({ provider: 'openai', runConfig: { ...runConfig, checkpointCountdownSeconds: 0 }, modelOverrides: {} }).runConfig.checkpointCountdownSeconds, 120);
+// "Always ask me" at the verification checkpoint: off unless saved as true.
+assert.equal(payload.runConfig.checkpointAlwaysAsk, false);
+assert.equal(buildUniversalSettingsPayload({ provider: 'openai', runConfig: { ...runConfig, checkpointAlwaysAsk: true }, modelOverrides: {} }).runConfig.checkpointAlwaysAsk, true);
+assert.equal(buildUniversalSettingsPayload({ provider: 'openai', runConfig: { ...runConfig, checkpointAlwaysAsk: 'yes' }, modelOverrides: {} }).runConfig.checkpointAlwaysAsk, false);
 
 console.log('settings-serialization.test.mjs: ok');

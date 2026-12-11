@@ -6,6 +6,7 @@ import type {
   SourceNormalizationDiagnostics,
   ValidationStrictness
 } from "../types";
+import { plural } from "./plural";
 import { isAddressLike } from "../data/verticalLogic";
 import {
   MIN_EVIDENCE_AUTHORITATIVE_SOURCES,
@@ -36,7 +37,8 @@ const OPENAI_API_URL = "https://api.openai.com/v1/responses";
 import { resolveProxyBaseUrl } from "./proxyBaseUrl";
 import { apiFetch, directFetch } from "./apiClient";
 import { sendWithRateLimitRetry } from "./rateLimitRetry";
-import { isContextLengthError, plannedInputChars, maxInputTokensFor, writeFromAllEvidence, type EvidenceBlock, type SynthesisInfo } from "./synthesisChunks";
+import { isContextLengthError, plannedInputChars, maxInputTokensFor, writeFromAllEvidence, readAllEvidenceInParts, type EvidenceBlock, type SynthesisInfo, type PartsReadInfo } from "./synthesisChunks";
+import { normalizeCritiqueGaps } from "./critiqueGaps";
 
 const PROXY_BASE_URL = resolveProxyBaseUrl();
 const USE_PROXY = PROXY_BASE_URL.length > 0;
@@ -736,9 +738,9 @@ export const performDeepResearch = async (
     Array.from(new Set(claims.map((c) => c.pageNote).filter((n): n is string => Boolean(n)))).forEach((note) => logCallback(`CLAIM CHECK WARNING: ${note}`));
     const viewCount = claims.filter((c) => c.kind === 'view').length;
     const unconfirmedFacts = claims.filter((c) => c.kind !== 'view' && c.status !== 'confirmed');
-    logCallback(`Claim check: ${confirmedCount} of ${claims.length} claims confirmed on their cited pages (${claims.filter((c) => ledger.settledByReference(c)).length} settled by a Google Maps listing, ${claims.filter((c) => c.confirmedFromPdf).length} from PDF text, ${claims.filter((c) => c.confirmedBy === 'sentence').length} by the quoted source sentence); ${viewCount} attributed views (no searches for views); ${unconfirmedFacts.length} facts not confirmed (${unconfirmedFacts.filter((c) => /could not be read|no cited URL/.test(c.checkNote || '')).length} with an unreadable or missing page). This agent launches no verification search: unconfirmed facts are pooled for the round's verification checkpoint.`);
+    logCallback(`Claim check: ${confirmedCount} of ${claims.length} ${plural(claims.length, 'claim')} confirmed on their cited pages (${claims.filter((c) => ledger.settledByReference(c)).length} settled by a Google Maps listing, ${claims.filter((c) => c.confirmedFromPdf).length} from PDF text, ${claims.filter((c) => c.confirmedBy === 'sentence').length} by the quoted source sentence); ${viewCount} attributed ${plural(viewCount, 'view')} (no searches for views); ${unconfirmedFacts.length} ${plural(unconfirmedFacts.length, 'fact')} not confirmed (${unconfirmedFacts.filter((c) => /could not be read|no cited URL/.test(c.checkNote || '')).length} with an unreadable or missing page). This agent launches no verification search: unconfirmed facts are pooled for the round's verification checkpoint.`);
     const uniquePooledSources = Array.from(new Map(level1.sources.map((item: any) => [item.uri, item])).values());
-    logCallback(`Research Complete. Indexed ${uniquePooledSources.length} unique sources.`);
+    logCallback(`Research Complete. Indexed ${uniquePooledSources.length} unique ${plural(uniquePooledSources.length, 'source')}.`);
     return {
       text: renderPooledResearchText(level1.text, claims),
       level1Text: level1.text,
@@ -764,11 +766,11 @@ export const performDeepResearch = async (
   const viewCount = claims.filter((c) => c.kind === 'view').length;
   const onRunPages = runPages.confirmed.length;
   Array.from(new Set(claims.map((c) => c.pageNote).filter((n): n is string => Boolean(n)))).forEach((note) => logCallback(`CLAIM CHECK WARNING: ${note}`));
-  logCallback(`Claim check: ${confirmedCount + onRunPages} of ${claims.length} claims confirmed (${onRunPages} on another page already fetched this run, ${byListing} settled by a Google Maps listing, ${fromPdf} from PDF text, ${bySentence} by the quoted source sentence); ${viewCount} attributed views (${unsettledViews.length} not shown on the cited page; no searches for views); ${notStated} not stated on the cited page; ${unreadable} cited page unreadable or missing; ${toSearch.length} facts answer the question and go to neutral searches grouped by subject words; ${unsettledBackground.filter((c) => c.status !== 'confirmed').length} background details left as not confirmed.`);
+  logCallback(`Claim check: ${confirmedCount + onRunPages} of ${claims.length} ${plural(claims.length, 'claim')} confirmed (${onRunPages} on another page already fetched this run, ${byListing} settled by a Google Maps listing, ${fromPdf} from PDF text, ${bySentence} by the quoted source sentence); ${viewCount} attributed ${plural(viewCount, 'view')} (${unsettledViews.length} not shown on the cited page; no searches for views); ${notStated} not stated on the cited page; ${unreadable} cited page unreadable or missing; ${toSearch.length} ${plural(toSearch.length, 'fact')} answer the question and go to neutral searches grouped by subject words; ${unsettledBackground.filter((c) => c.status !== 'confirmed').length} background ${plural(unsettledBackground.filter((c) => c.status !== 'confirmed').length, 'detail')} left as not confirmed.`);
   if (onRunPages > 0) {
-    logCallback(`RUN PAGES: ${onRunPages} of ${planned.length + unsettledBackground.length} unconfirmed facts confirmed on other pages already fetched this run (${runPages.pagesChecked} pages checked; no new search): ${runPages.confirmed.map((c) => `${c.entity} ${c.attribute} on ${c.confirmedOn}`).join('; ')}`);
+    logCallback(`RUN PAGES: ${onRunPages} of ${planned.length + unsettledBackground.length} unconfirmed ${plural(planned.length + unsettledBackground.length, 'fact')} confirmed on other pages already fetched this run (${runPages.pagesChecked} ${plural(runPages.pagesChecked, 'page')} checked; no new search): ${runPages.confirmed.map((c) => `${c.entity} ${c.attribute} on ${c.confirmedOn}`).join('; ')}`);
   } else {
-    logCallback(`RUN PAGES: none of ${planned.length + unsettledBackground.length} unconfirmed facts found on the ${runPages.pagesChecked} other pages already fetched this run.`);
+    logCallback(`RUN PAGES: none of ${planned.length + unsettledBackground.length} unconfirmed ${plural(planned.length + unsettledBackground.length, 'fact')} found on the ${runPages.pagesChecked} other pages already fetched this run.`);
   }
   // (F) One neutral search per subject: entities that contain a shorter subject's words share its
   // search ("COP31 location" and "COP31 summit" go with "COP31"), naming every attribute still
@@ -777,7 +779,7 @@ export const performDeepResearch = async (
   const groups = ledger.groupForNeutralSearch(toSearch);
   const merges = groups.filter((g) => g.entities.length > 1 || g.entities[0] !== g.subject);
   if (toSearch.length > 0) {
-    logCallback(`NEUTRAL CHECK GROUPS: ${toSearch.length} facts, ${new Set(toSearch.map((c) => c.entity.toLowerCase().trim())).size} distinct subjects, grouped by subject words into ${groups.length} searches.${merges.length ? ` Merged: ${merges.map((g) => `"${g.subject}" <- ${g.entities.filter((e) => e !== g.subject).map((e) => `"${e}"`).join(', ')}`).join('; ')}` : ''}`);
+    logCallback(`NEUTRAL CHECK GROUPS: ${toSearch.length} ${plural(toSearch.length, 'fact')}, ${new Set(toSearch.map((c) => c.entity.toLowerCase().trim())).size} distinct ${plural(new Set(toSearch.map((c) => c.entity.toLowerCase().trim())).size, 'subject')}, grouped by subject words into ${groups.length} ${plural(groups.length, 'search')}.${merges.length ? ` Merged: ${merges.map((g) => `"${g.subject}" <- ${g.entities.filter((e) => e !== g.subject).map((e) => `"${e}"`).join(', ')}`).join('; ')}` : ''}`);
   }
   await Promise.all(groups.map(async (group) => {
     const shared = ledger.shareSubjectSearch(group, (q) => singleSearch(q, `Find these facts about ${group.subject}, each with its source and date.${questionLine}`, l2Model, logCallback, { signal: options?.signal }));
@@ -800,7 +802,7 @@ export const performDeepResearch = async (
     neutral.map((n) => `Query: ${n.query}${n.reused ? ' (shared with another agent)' : ''}\nResult: ${n.result.error ? `[search failed: ${n.result.error}]` : n.result.text}`).join("\n---\n") || 'none needed'
   );
 
-  logCallback(`Research Complete. Indexed ${uniqueSources.length} unique sources.`);
+  logCallback(`Research Complete. Indexed ${uniqueSources.length} unique ${plural(uniqueSources.length, 'source')}.`);
 
   return {
     text: combinedText,
@@ -839,28 +841,50 @@ export const runVerificationSearch = async (
 };
 
 // --- PHASE 3: CRITIQUE ---
+export type CritiqueHooks = {
+  /** progress and warnings for the run log (input size, parts, provider refusals, parts not read) */
+  log?: (message: string, level?: "info" | "warning" | "error") => void;
+  /** tests: the model's maximum input tokens */
+  maxInputTokens?: number;
+};
+
+/**
+ * The red team reads EVERY finding of the run. One request when they fit; when they are longer
+ * than the model accepts, they are split at finding and paragraph boundaries, each part is
+ * critiqued, and the part critiques are combined in one more request (see synthesisChunks.ts).
+ * Nothing is truncated. `partsInfo` on the result says how the findings were read.
+ */
 export const critiqueAndFindGaps = async (
   topic: string,
-  currentFindings: string,
+  currentFindings: string | EvidenceBlock[],
   contextText?: string,
   modelOverrides?: ModelOverrides,
-  options?: RequestOptions
+  options?: RequestOptions,
+  hooks?: CritiqueHooks
 ) => {
   ensureOpenAIReady();
   const model = resolveRoleModel('critique', modelOverrides);
+  const log = hooks?.log || (() => {});
+  const blocks: EvidenceBlock[] = typeof currentFindings === "string" ? [{ label: "findings", text: currentFindings }] : currentFindings;
 
   const currentDate = new Date().toDateString();
-  const prompt = `
+  const head = `
     Topic: ${topic}
     Current Date: ${currentDate}
     Research Context (taxonomy + blueprint):
-    ${contextText || "none"}
-    Current Findings Summary: ${currentFindings}...
-
+    ${contextText || "none"}`;
+  const role = `
     You are the "Red Team" Critic.
 
     CRITICAL RULE: Trust external data (search results) over your internal training data for dates/events after 2023.
-
+`;
+  const queryRules = `Write queries neutrally: name the entity and the attribute, never the
+    value being checked. Do not repeat a search listed under "Searches already run".`;
+  const buildPrompt = (findings: string, part?: { index: number; total: number }) => `${head}
+    ${part ? `The findings of this run are too long for one request, so they are read in ${part.total} parts. This is PART ${part.index + 1} OF ${part.total}.
+    You see ONLY this part; the other parts are critiqued separately and all critiques are combined afterwards.
+    ` : ""}Current Findings Summary: ${findings}...
+${role}
     CHECKLIST:
     1. Are there conflicting numbers or claims? (A conflict needs a search that settles it.)
     2. Did we only find positive news? (We need the negatives).
@@ -868,19 +892,93 @@ export const critiqueAndFindGaps = async (
     4. Is any part of the user's question still unanswered, or any blueprint field that matters for it missing?
 
     List EVERY gap that matters for answering the user's request, each with one precise web search
-    query that would fill it. Write queries neutrally: name the entity and the attribute, never the
-    value being checked. Do not repeat a search listed under "Searches already run". If nothing
+    query that would fill it. ${queryRules} If nothing
     important is missing, return an empty list.
-
+    ${part ? `
+    Because another part may hold what this part lacks, also fill "established": the facts THIS part
+    settles for the user's question (exact values, dates, names, each with its source URL), the
+    negatives and alternatives it covers, and every figure or claim that conflicts inside this part.
+    The combining step uses it to drop gaps another part already fills and to spot conflicts between parts.
+    ` : ""}
     Return JSON only, with this shape:
-    { "isExhaustive": boolean, "gapAnalysis": string, "gaps": [{ "name": string, "task": string, "query": string }] }
+    { "isExhaustive": boolean, "gapAnalysis": string, ${part ? `"established": string, ` : ""}"gaps": [{ "name": string, "task": string, "query": string }] }
   `;
 
+  // A request refused as too long is split and sent again; it is not a failed call.
+  const critiqueOptions: RequestOptions = { ...options, contextRefusalHandled: true };
+  let info: PartsReadInfo | undefined;
   try {
-    return await jsonRequest(model, prompt, options);
+    const read = await readAllEvidenceInParts<any>({
+      tag: "RED TEAM",
+      what: "red-team critique",
+      model,
+      blocks,
+      budgetChars: plannedInputChars(model, hooks?.maxInputTokens),
+      overheadChars: buildPrompt("", { index: 0, total: 1 }).length + 400,
+      maxInputTokens: hooks?.maxInputTokens ?? maxInputTokensFor(model),
+      whole: (input) => jsonRequest(model, buildPrompt(input), critiqueOptions),
+      part: (part, index, total) => jsonRequest(model, buildPrompt(part.text, { index, total }), critiqueOptions),
+      log
+    });
+    info = read.info;
+    if (read.whole !== null) return { ...read.whole, partsInfo: info };
+
+    // Combine the part critiques. Every part's gaps go in; only the combining model's stated
+    // removals (a gap another part fills, or a duplicate) come out, and the log names them.
+    const partGaps = read.parts.map((p) => normalizeCritiqueGaps(p.result));
+    const allGaps = partGaps.flat();
+    const union = normalizeCritiqueGaps({ gaps: allGaps });
+    const unionCritique = () => ({
+      isExhaustive: read.parts.every((p) => p.result?.isExhaustive === true) && union.length === 0 && info!.lostParts.length === 0,
+      gapAnalysis: read.parts.map((p, i) => `Part ${i + 1} of ${read.parts.length}: ${String(p.result?.gapAnalysis || "").trim() || "(no analysis)"}`).join(" | "),
+      gaps: union,
+      partsInfo: info
+    });
+    const combinePrompt = `${head}
+${role}
+    The findings of this run were too long for one request, so they were read in ${read.parts.length} parts and each
+    part was critiqued on its own. Below, for every part: the facts it established, its gap analysis
+    and the gaps it listed. A part's critic saw only that part.
+
+    Combine them into ONE critique of the whole run:
+    - Keep every gap that no part's established facts fill.
+    - Merge gaps that ask for the same thing into one gap with one query.
+    - Remove a gap ONLY when another part's established facts state exactly what it asks for; list each
+      removed gap in "removed" with its query and which part fills it.
+    - Add a gap, with a search that settles it, wherever the established facts of different parts conflict.
+    - A part marked PART NOT READ could not be read at all: say so in gapAnalysis.
+    ${queryRules}
+
+    Return JSON only, with this shape:
+    { "isExhaustive": boolean, "gapAnalysis": string, "gaps": [{ "name": string, "task": string, "query": string }], "removed": [{ "query": string, "reason": string }] }
+
+    CRITIQUES OF THE PARTS:
+    ${read.parts.map((p, i) => `
+    --- PART ${i + 1} OF ${read.parts.length} (findings from: ${p.labels.join("; ")}) ---
+    ESTABLISHED: ${String(p.result?.established || "").trim() || "(nothing stated)"}
+    GAP ANALYSIS: ${String(p.result?.gapAnalysis || "").trim() || "(none)"}
+    GAPS: ${partGaps[i].length ? partGaps[i].map((g) => `\n    - ${g.name} | ${g.task} | query: ${g.query}`).join("") : "none"}`).join("\n")}
+    ${info.lostParts.map((p) => `
+    --- PART NOT READ: ${p.chars.toLocaleString()} characters from ${p.labels.join(", ")} could not be read (${p.reason}) ---`).join("\n")}
+  `;
+    const partWord = `${read.parts.length} part critique${read.parts.length === 1 ? "" : "s"}`;
+    const gapWord = (n: number) => `${n} gap${n === 1 ? "" : "s"}`;
+    try {
+      const combined = await jsonRequest(model, combinePrompt, options);
+      const gaps = normalizeCritiqueGaps(combined);
+      const removed: Array<{ query: string; reason: string }> = (Array.isArray(combined?.removed) ? combined.removed : [])
+        .map((r: any) => ({ query: String(r?.query || "").trim(), reason: String(r?.reason || "").trim() }))
+        .filter((r: { query: string }) => r.query);
+      log(`RED TEAM IN PARTS: ${partWord} listed ${gapWord(allGaps.length)} in all; combined into ${gaps.length}.${removed.length ? ` ${gapWord(removed.length)} removed because another part fills ${removed.length === 1 ? "it" : "them"}: ${removed.map((r) => `"${r.query}" (${r.reason || "no reason given"})`).join("; ")}.` : ""}`, "info");
+      return { ...combined, gaps, partsInfo: info };
+    } catch (error) {
+      if ((error as any)?.name === 'AbortError') throw error;
+      log(`RED TEAM IN PARTS: combining the ${partWord} failed (${toSafeErrorMessage(error)}). All ${gapWord(union.length)} the parts listed are kept as they are (duplicates and gaps another part fills were not removed).`, "warning");
+      return unionCritique();
+    }
   } catch (error) {
     if ((error as any)?.name === 'AbortError') throw error;
-    return { isExhaustive: true, gapAnalysis: "Critique failed (AI call error); gap fill not run.", gaps: [], error: toSafeErrorMessage(error) };
+    return { isExhaustive: true, gapAnalysis: "Critique failed (AI call error); gap fill not run.", gaps: [], error: toSafeErrorMessage(error), partsInfo: info };
   }
 };
 

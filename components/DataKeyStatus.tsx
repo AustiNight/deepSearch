@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { apiFetch } from '../services/apiClient';
 
-type Status = { configured: boolean; census: boolean; fred: boolean };
+type Status = { configured: boolean; census: boolean; fred: boolean; bls?: boolean };
 
 /** Server-side data keys (held as Worker secrets; never sent to the browser). Missing keys are shown loudly. */
 export const DataKeyStatus: React.FC = () => {
@@ -23,6 +23,7 @@ export const DataKeyStatus: React.FC = () => {
       {line(status.configured, 'Google Places: key configured (local-business questions only; cost shown per run)', 'Google Places: NO API KEY CONFIGURED (set GOOGLE_PLACES_API_KEY on the Worker)')}
       {line(status.census, 'US Census (ACS): key configured', 'US Census (ACS): NEEDS KEY (set CENSUS_API_KEY on the Worker)')}
       {line(status.fred, 'FRED: key configured', 'FRED: NEEDS KEY (set FRED_API_KEY on the Worker); FRED data is not fetched')}
+      {line(Boolean(status.bls), 'BLS: key configured (v2 API, full series)', 'BLS: NO KEY (set BLS_API_KEY on the Worker); requests go without a key, BLS may refuse them (HTTP 429) and returns only the latest 3 years')}
     </div>
   );
 };

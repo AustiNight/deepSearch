@@ -1,3 +1,4 @@
+import { plural } from '../services/plural';
 import React from 'react';
 import { FinalReport } from '../types';
 import ReactMarkdown from 'react-markdown';
@@ -590,8 +591,8 @@ export const ReportView: React.FC<Props> = ({ report, onRefreshPlace }) => {
                   <span className="text-gray-200">{attachment.name}</span>
                   <span className={complete ? 'text-gray-400' : 'text-yellow-400 font-semibold'}>
                     {attachment.expected !== undefined
-                      ? `${attachment.fetched} of ${attachment.expected} records${complete ? '' : ' (INCOMPLETE)'}`
-                      : `${attachment.fetched} records`}
+                      ? `${attachment.fetched} of ${attachment.expected} ${plural(attachment.expected, 'record')}${complete ? '' : ' (INCOMPLETE)'}`
+                      : `${attachment.fetched} ${plural(attachment.fetched, 'record')}`}
                     {attachment.datasetUpdatedAt ? ` · dataset updated ${attachment.datasetUpdatedAt}` : ''}
                   </span>
                   {attachment.attribution && <span className="text-gray-400">{attachment.attribution}</span>}

@@ -178,6 +178,8 @@ export const sanitizeRunConfig = (rawRunConfig, defaults) => {
   // Seconds the verification checkpoint dialog waits for an answer (default 120, at least 1).
   const rawCountdown = toNumber(base.checkpointCountdownSeconds, toNumber(fallback.checkpointCountdownSeconds, 120));
   const checkpointCountdownSeconds = rawCountdown >= 1 ? Math.floor(rawCountdown) : 120;
+  // "Always ask me": show the checkpoint dialog even when the Overseer says no (off unless saved as true).
+  const checkpointAlwaysAsk = base.checkpointAlwaysAsk === true;
 
   const normalizePriorityWeights = (raw, defaults) => {
     const rawWeights = isPlainObject(raw) ? raw : {};
@@ -217,6 +219,7 @@ export const sanitizeRunConfig = (rawRunConfig, defaults) => {
     earlyStopNewDomains,
     earlyStopNewSources,
     checkpointCountdownSeconds,
+    checkpointAlwaysAsk,
     estimatedCallLatencyMs,
     priorityWeights
   };

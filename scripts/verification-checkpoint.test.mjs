@@ -8,7 +8,7 @@ const { ClaimLedger } = await import("../services/claimLedger.ts");
 const {
   buildCheckPool, buildOverseerPrompt, parseOverseerVerdict, verdictFromFailure, estimateRoundCost,
   buildCheckpointPrompt, ledgerCounts, describeCheckpoint, checkpointReportSection, resolveCountdownSeconds,
-  DEFAULT_CHECKPOINT_COUNTDOWN_SECONDS, STOP_REASON_TEXT, claimLabel
+  DEFAULT_CHECKPOINT_COUNTDOWN_SECONDS, STOP_REASON_TEXT, claimLabel, fallbackSummaries
 } = await import("../services/verificationCheckpoint.ts");
 const { performDeepResearch, renderPooledResearchText, runVerificationSearch, judgeVerificationRound } = await import("../services/openaiService.ts");
 const { getUsageSnapshot, resetUsageLedger, recordOpenAIResponse } = await import("../services/usageLedger.ts");
@@ -123,6 +123,25 @@ assert.match(refreshed, /\[CONFIRMED ON https:\/\/wire\.example\/b\] Climate fin
   assert.ok(Math.abs(estimate.estimateUsd - 2 * per) < 1e-9);
   assert.match(estimate.basis, /^2 searches x \$0\.02 \(average of the 3 research searches run so far in this run;/);
   assert.equal(estimateRoundCost(5, { searchRequests: 0, searchRequestCostUsd: 0, checkRequests: 0, checkRequestCostUsd: 0 }).estimateUsd, null, "no measurement, no invented number");
+  // singular and plural: "1 search", never "1 searches"
+  assert.match(estimateRoundCost(1, usage).basis, /^1 search x \$0\.02 \(average of the 3 research searches run so far/);
+  assert.match(estimateRoundCost(1, { searchRequests: 1, searchRequestCostUsd: 0.05, checkRequests: 0, checkRequestCostUsd: 0 }).basis, /^1 search x \$0\.05 \(average of the 1 research search run so far in this run;/);
+  assert.match(estimateRoundCost(3, { searchRequests: 9, searchRequestCostUsd: 1, checkRequests: 1, checkRequestCostUsd: 0.06 }).basis, /^3 searches x \$0\.06 \(average of the 1 verification search already run in this run\)$/);
+  assert.match(estimateRoundCost(1, { searchRequests: 0, searchRequestCostUsd: 0, checkRequests: 0, checkRequestCostUsd: 0 }).basis, /^1 search; no priced search/);
+  assert.match(estimateRoundCost(0, usage).basis, /^0 searches x/);
+  {
+    const { plural, countOf } = await import("../services/plural.ts");
+    assert.equal(countOf(1, "search"), "1 search");
+    assert.equal(countOf(2, "search"), "2 searches");
+    assert.equal(countOf(0, "fact"), "0 facts");
+    assert.equal(plural("?", "call"), "calls");
+    const one = fallbackSummaries({ claims: 1, facts: 1, views: 1, confirmedFacts: 1, unconfirmedFacts: 0, disputedGroups: 1 }, { toSearch: [{}] });
+    assert.equal(one.verified, "1 of 1 fact is confirmed on a source page; 1 opinion or criticism is recorded with who said it.");
+    assert.equal(one.lacking, "1 fact that answers the question is not confirmed on any page read in this run; 1 fact has sources that disagree.");
+    const line = describeCheckpoint({ round: 1, label: "After round 1", pooledFacts: 1, requests: 1, confirmedOnRunPages: 1, overseer: "no", overseerReasoning: "r", verifiedSummary: "", lackingSummary: "", costSoFarUsd: 0.5, queriesRun: [], queriesFailed: [], skippedByOverseer: [], notSearched: [{ claim: "c", reason: "r" }] });
+    assert.match(line, /^After round 1: 1 fact that answers the question was not confirmed on any page read in this run; grouped into 1 check request \(1 more fact was confirmed on pages already fetched, at no cost\)\./);
+    assert.match(line, /NOT VERIFIED BY SEARCH \(1 fact; treat each as not confirmed\):/);
+  }
   // once verification searches have run, they are the measure
   const later = estimateRoundCost(10, { searchRequests: 20, searchRequestCostUsd: 1, checkRequests: 4, checkRequestCostUsd: 0.4 });
   assert.ok(Math.abs(later.estimateUsd - 1.0) < 1e-9);
@@ -167,6 +186,41 @@ assert.match(prompt, /Run cost so far: \$0\.06/);
   assert.equal(v.worthIt, false);
   assert.equal(v.queries.length, 0);
   assert.equal(v.reasoning, "The confirmed facts already answer the question.");
+}
+{
+  // "Always ask me" ON: a "no" still carries the searches, because the user decides
+  const raw = { worthAnotherRound: false, reasoning: "The confirmed facts already answer the question.", verifiedSummary: "v", lackingSummary: "l", queries: [{ query: "COP31 dates and venue", covers: ["k1"] }] };
+  const v = parseOverseerVerdict(raw, pool.requests, { alwaysAsk: true });
+  assert.equal(v.worthIt, false);
+  assert.equal(v.reasoning, "The confirmed facts already answer the question.");
+  assert.equal(v.queries.length, 2, "its optimised search, plus the request it did not place with its own query");
+  assert.equal(v.queries[0].query, "COP31 dates and venue");
+  assert.ok(v.queries[1].original);
+  // a "no" with no searches at all: every pooled request keeps its own query
+  const bare = parseOverseerVerdict({ worthAnotherRound: false, reasoning: "r" }, pool.requests, { alwaysAsk: true });
+  assert.equal(bare.queries.length, pool.requests.length);
+  assert.ok(bare.queries.every((q) => q.original));
+  // requests it skipped with a reason stay skipped
+  const skip = parseOverseerVerdict({ worthAnotherRound: false, reasoning: "r", queries: [{ query: "COP31 dates and venue", covers: ["k1"] }], skip: [{ ids: ["k2"], reason: "procedural detail" }] }, pool.requests, { alwaysAsk: true });
+  assert.equal(skip.queries.length, 1);
+  assert.equal(skip.skipped.length, 1);
+  // OFF (the default) is unchanged
+  assert.equal(parseOverseerVerdict(raw, pool.requests, { alwaysAsk: false }).queries.length, 0);
+  // the prompt asks for the searches either way only when the setting is on
+  const base = { question: "q", round: 1, pool, ledger, costSoFarUsd: 0.06, estimate };
+  assert.ok(!/asked either way/.test(buildOverseerPrompt(base)));
+  assert.equal(buildOverseerPrompt({ ...base, alwaysAsk: false }), buildOverseerPrompt(base));
+  assert.match(buildOverseerPrompt({ ...base, alwaysAsk: true }), /The user has chosen to be asked either way/);
+  assert.ok(!/\(empty if worthAnotherRound is false\)/.test(buildOverseerPrompt({ ...base, alwaysAsk: true })));
+  // the dialog knows the Overseer said no, and the record says the user was asked anyway
+  const dialogNo = buildCheckpointPrompt({ id: "n", round: 1, question: "q", verdict: v, pool, counts: ledgerCounts(ledger), costSoFarUsd: 1, estimate: estimateRoundCost(v.queries.length, getUsageSnapshot()), countdownSeconds: 120, now: 0 });
+  assert.equal(dialogNo.overseerSaysNo, true);
+  assert.equal(dialogNo.queries.length, 2);
+  assert.equal(dialogNo.reasoning, "The confirmed facts already answer the question.");
+  const rec = { round: 1, label: "After round 1", pooledFacts: 3, requests: 2, confirmedOnRunPages: 0, overseer: "no", overseerReasoning: "Not worth it.", verifiedSummary: "", lackingSummary: "", costSoFarUsd: 0.5, estimateUsd: 0.1, estimateBasis: "2 searches x $0.05", countdownSeconds: 120, queriesRun: [], queriesFailed: [], skippedByOverseer: [], notSearched: [] };
+  assert.match(describeCheckpoint({ ...rec, userDecision: "approve", askedAnyway: true }), /Overseer's judgement: another round of verification searches is NOT worth its cost\. Its reasoning: Not worth it\.\n.*The user was asked anyway, because the "Always ask me" setting is on\. Decision: the user approved the round\./);
+  assert.match(describeCheckpoint({ ...rec, userDecision: "timeout", askedAnyway: true }), /asked anyway.*Decision: nobody answered within 120 seconds/);
+  assert.match(describeCheckpoint({ ...rec }), /The user was not asked, because the Overseer said no\./);
 }
 {
   // unusable answer or failed call: no silent yes or no; the user gets the unoptimised set and the error

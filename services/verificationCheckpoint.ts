@@ -11,6 +11,7 @@
 // This file holds the parts with no UI and no network: pooling, the Overseer prompt, reading its
 // answer, the cost estimate and the text that goes into the log and the report.
 
+import { plural } from "./plural";
 import type { CheckRequest, Claim, ClaimLedger } from "./claimLedger";
 import type { UsageSnapshot } from "./usageLedger";
 import type { CheckpointDecision, VerificationCheckpointPrompt } from "../types";
@@ -97,13 +98,13 @@ const usd = (value: number) => (value > 0 && value < 0.01 ? `$${value.toFixed(4)
 export const estimateRoundCost = (queryCount: number, usage: Pick<UsageSnapshot, "searchRequests" | "searchRequestCostUsd" | "checkRequests" | "checkRequestCostUsd">): CostEstimate => {
   if (usage.checkRequests > 0 && usage.checkRequestCostUsd > 0) {
     const per = usage.checkRequestCostUsd / usage.checkRequests;
-    return { queryCount, perSearchUsd: per, estimateUsd: per * queryCount, basis: `${queryCount} searches x ${usd(per)} (average of the ${usage.checkRequests} verification searches already run in this run)` };
+    return { queryCount, perSearchUsd: per, estimateUsd: per * queryCount, basis: `${queryCount} ${plural(queryCount, 'search')} x ${usd(per)} (average of the ${usage.checkRequests} verification ${plural(usage.checkRequests, 'search')} already run in this run)` };
   }
   if (usage.searchRequests > 0 && usage.searchRequestCostUsd > 0) {
     const per = usage.searchRequestCostUsd / usage.searchRequests;
-    return { queryCount, perSearchUsd: per, estimateUsd: per * queryCount, basis: `${queryCount} searches x ${usd(per)} (average of the ${usage.searchRequests} research searches run so far in this run; a verification search that names several facts can cost more)` };
+    return { queryCount, perSearchUsd: per, estimateUsd: per * queryCount, basis: `${queryCount} ${plural(queryCount, 'search')} x ${usd(per)} (average of the ${usage.searchRequests} research ${plural(usage.searchRequests, 'search')} run so far in this run; a verification search that names several facts can cost more)` };
   }
-  return { queryCount, perSearchUsd: null, estimateUsd: null, basis: `${queryCount} searches; no priced search has completed in this run yet, so there is no measured cost per search to multiply by` };
+  return { queryCount, perSearchUsd: null, estimateUsd: null, basis: `${queryCount} ${plural(queryCount, 'search')}; no priced search has completed in this run yet, so there is no measured cost per search to multiply by` };
 };
 
 const claimLine = (c: Claim) => `${c.entity} | ${c.attribute} | ${c.value}${c.sourceUrl ? ` | ${c.sourceUrl}` : ""}`;
@@ -116,6 +117,8 @@ export const buildOverseerPrompt = (input: {
   ledger: ClaimLedger;
   costSoFarUsd: number;
   estimate: CostEstimate;
+  /** "Always ask me" is on: the user sees the dialog even on a "no", so the searches are wanted either way */
+  alwaysAsk?: boolean;
 }) => {
   const all = input.ledger.all();
   const confirmed = all.filter((c) => c.kind !== "view" && c.status === "confirmed");
@@ -138,7 +141,7 @@ Decide, for the person who pays for the searches:
 2. reasoning: 2 to 4 plain sentences explaining the decision.
 3. verifiedSummary: 1 to 3 plain sentences, very high level: what is verified so far.
 4. lackingSummary: 1 to 3 plain sentences, very high level: what is still not verified.
-5. queries: the optimised list of web searches for the round (empty if worthAnotherRound is false). Merge requests that one search can settle, split a request that is too broad for one search, and word each search precisely. Every search must be neutral: name the subject and the facts wanted, NEVER the value being checked. For each search give the ids of the requests it covers.
+5. queries: the optimised list of web searches for the round ${input.alwaysAsk ? "(The user has chosen to be asked either way: give the list even if worthAnotherRound is false, exactly as you would for true)" : "(empty if worthAnotherRound is false)"}. Merge requests that one search can settle, split a request that is too broad for one search, and word each search precisely. Every search must be neutral: name the subject and the facts wanted, NEVER the value being checked. For each search give the ids of the requests it covers.
 6. skip: requests that do not deserve a search, each with the reason.
 Every request id must appear in "queries[].covers" or in "skip[].ids".
 
@@ -188,7 +191,7 @@ export const verdictFromFailure = (requests: CheckRequest[], error: string): Ove
  * Read the Overseer's answer. No request is lost: one it neither covers nor skips keeps its own
  * query. A request both covered and skipped is searched.
  */
-export const parseOverseerVerdict = (raw: any, requests: CheckRequest[]): OverseerVerdict => {
+export const parseOverseerVerdict = (raw: any, requests: CheckRequest[], options?: { alwaysAsk?: boolean }): OverseerVerdict => {
   if (!raw || typeof raw !== "object" || typeof raw.worthAnotherRound !== "boolean") {
     return verdictFromFailure(requests, "the Overseer's answer did not say whether another round is worth it");
   }
@@ -215,23 +218,25 @@ export const parseOverseerVerdict = (raw: any, requests: CheckRequest[]): Overse
   }
   const worthIt = raw.worthAnotherRound === true;
   const placed = new Set([...covered, ...skipped.map((s) => s.request.id)]);
-  // Only a "yes" needs every request placed; on a "no" nothing is searched at all.
-  const keptOriginal = worthIt ? requests.filter((r) => !placed.has(r.id)) : [];
+  // Only a "yes" needs every request placed; on a "no" nothing is searched at all, unless
+  // "Always ask me" is on: then the user decides, so the searches are kept as for a "yes".
+  const keep = worthIt || options?.alwaysAsk === true;
+  const keptOriginal = keep ? requests.filter((r) => !placed.has(r.id)) : [];
   return {
     worthIt,
     reasoning: text(raw.reasoning),
     verifiedSummary: text(raw.verifiedSummary),
     lackingSummary: text(raw.lackingSummary),
-    queries: worthIt ? [...queries, ...originalQueries(keptOriginal)] : [],
-    skipped: worthIt ? skipped : [],
+    queries: keep ? [...queries, ...originalQueries(keptOriginal)] : [],
+    skipped: keep ? skipped : [],
     keptOriginal
   };
 };
 
 /** Counts-only summaries, used when the Overseer gave none (its call failed). */
 export const fallbackSummaries = (counts: LedgerCounts, pool: CheckPool) => ({
-  verified: `${counts.confirmedFacts} of ${counts.facts} facts are confirmed on a source page; ${counts.views} opinions and criticisms are recorded with who said them.`,
-  lacking: `${pool.toSearch.length} facts that answer the question are not confirmed on any page read in this run${counts.disputedGroups > 0 ? `; ${counts.disputedGroups} facts have sources that disagree` : ""}.`
+  verified: `${counts.confirmedFacts} of ${counts.facts} ${plural(counts.facts, 'fact')} ${plural(counts.facts, 'is', 'are')} confirmed on a source page; ${counts.views} ${plural(counts.views, 'opinion or criticism is recorded with who said it', 'opinions and criticisms are recorded with who said them')}.`,
+  lacking: `${pool.toSearch.length} ${plural(pool.toSearch.length, 'fact')} that ${plural(pool.toSearch.length, 'answers', 'answer')} the question ${plural(pool.toSearch.length, 'is', 'are')} not confirmed on any page read in this run${counts.disputedGroups > 0 ? `; ${counts.disputedGroups} ${plural(counts.disputedGroups, 'fact')} ${plural(counts.disputedGroups, 'has', 'have')} sources that disagree` : ""}.`
 });
 
 /** Everything the gate 2 dialog shows. */
@@ -256,6 +261,7 @@ export const buildCheckpointPrompt = (input: {
     lackingSummary: input.verdict.lackingSummary || fallback.lacking,
     reasoning: input.verdict.reasoning,
     overseerError: input.verdict.error,
+    overseerSaysNo: !input.verdict.error && !input.verdict.worthIt,
     counts: { ...input.counts, pooledFacts: input.pool.toSearch.length, requests: input.pool.requests.length },
     queries: input.verdict.queries.map((q) => q.query),
     skipped: input.verdict.skipped.map((s) => ({ what: `${s.request.subject}: ${s.request.labels.join(", ")}`, reason: s.reason })),
@@ -278,8 +284,10 @@ export type CheckpointRecord = {
   overseerError?: string;
   verifiedSummary: string;
   lackingSummary: string;
-  /** undefined when the Overseer said no (the user was not asked) */
+  /** undefined when the Overseer said no and the user was not asked ("Always ask me" off) */
   userDecision?: CheckpointDecision;
+  /** the Overseer said no and the user was asked anyway ("Always ask me" on) */
+  askedAnyway?: boolean;
   countdownSeconds?: number;
   costSoFarUsd: number;
   estimateUsd?: number | null;
@@ -302,7 +310,7 @@ export const STOP_REASON_TEXT: Record<"overseer_no" | "stop" | "timeout", string
 /** One checkpoint as plain text (progress log, synthesis input and the report section). */
 export const describeCheckpoint = (r: CheckpointRecord): string => {
   const lines: string[] = [];
-  lines.push(`${r.label}: ${r.pooledFacts} facts that answer the question were not confirmed on any page read in this run; grouped into ${r.requests} check requests (${r.confirmedOnRunPages} more facts were confirmed on pages already fetched, at no cost).`);
+  lines.push(`${r.label}: ${r.pooledFacts} ${plural(r.pooledFacts, 'fact')} that ${plural(r.pooledFacts, 'answers', 'answer')} the question ${plural(r.pooledFacts, 'was', 'were')} not confirmed on any page read in this run; grouped into ${r.requests} check ${plural(r.requests, 'request')} (${r.confirmedOnRunPages} more ${plural(r.confirmedOnRunPages, 'fact')} ${plural(r.confirmedOnRunPages, 'was', 'were')} confirmed on pages already fetched, at no cost).`);
   if (r.overseer === "failed") lines.push(`The Overseer's judgement call failed (${r.overseerError || "unknown error"}), so the unoptimised checks were put to the user.`);
   else lines.push(`Overseer's judgement: ${r.overseer === "yes" ? "another round of verification searches may be worth it" : "another round of verification searches is NOT worth its cost"}. Its reasoning: ${r.overseerReasoning || "(none given)"}`);
   if (r.verifiedSummary) lines.push(`Verified so far: ${r.verifiedSummary}`);
@@ -311,8 +319,8 @@ export const describeCheckpoint = (r: CheckpointRecord): string => {
     const estimate = r.estimateUsd === null || r.estimateUsd === undefined ? "no estimate (no measured search cost)" : `about ${usd(r.estimateUsd)}`;
     const decision = r.userDecision === "approve" ? "the user approved the round"
       : r.userDecision === "stop" ? "the user chose \"Stop — write report\""
-        : `nobody answered within ${r.countdownSeconds} seconds, so the run stopped and wrote the report`;
-    lines.push(`Cost so far ${usd(r.costSoFarUsd)}; estimated cost of the round ${estimate}${r.estimateBasis ? ` (${r.estimateBasis})` : ""}. Decision: ${decision}.`);
+        : `nobody answered within ${r.countdownSeconds} ${plural(r.countdownSeconds, 'second')}, so the run stopped and wrote the report`;
+    lines.push(`Cost so far ${usd(r.costSoFarUsd)}; estimated cost of the round ${estimate}${r.estimateBasis ? ` (${r.estimateBasis})` : ""}.${r.askedAnyway ? ' The user was asked anyway, because the "Always ask me" setting is on.' : ""} Decision: ${decision}.`);
   } else {
     lines.push(`Cost so far ${usd(r.costSoFarUsd)}. The user was not asked, because the Overseer said no.`);
   }
@@ -320,7 +328,7 @@ export const describeCheckpoint = (r: CheckpointRecord): string => {
   if (r.queriesFailed.length > 0) lines.push(`Verification searches that FAILED (${r.queriesFailed.length}): ${r.queriesFailed.map((q) => `"${q}"`).join("; ")}`);
   if (r.skippedByOverseer.length > 0) lines.push(`Left out of the round by the Overseer (${r.skippedByOverseer.length}): ${r.skippedByOverseer.map((s) => `${s.what} (${s.reason})`).join("; ")}`);
   if (r.notSearched.length > 0) {
-    lines.push(`NOT VERIFIED BY SEARCH (${r.notSearched.length} facts; treat each as not confirmed):`);
+    lines.push(`NOT VERIFIED BY SEARCH (${r.notSearched.length} ${plural(r.notSearched.length, 'fact')}; treat each as not confirmed):`);
     r.notSearched.forEach((n) => lines.push(`- ${n.claim} (${n.reason})`));
   }
   return lines.join("\n");

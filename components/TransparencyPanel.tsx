@@ -1,3 +1,4 @@
+import { plural } from '../services/plural';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Terminal } from 'lucide-react';
 import { SETTINGS_LOCAL_UPDATED_AT_KEY, SETTINGS_UPDATED_AT_KEY, SETTINGS_VERSION_KEY, TRANSPARENCY_MAP_INVALIDATE_EVENT } from '../constants';
@@ -166,7 +167,7 @@ export const TransparencyPanel: React.FC<TransparencyPanelProps> = ({ open, onCl
     width: `${100 / normalizedScale}%`
   };
   const integrityLabel = !mapData.integrity.ok
-    ? `Integrity warning: ${mapData.integrity.missingVerticals.length} vertical(s), ${mapData.integrity.missingSubtopics.length} subtopic(s) missing.`
+    ? `Integrity warning: ${mapData.integrity.missingVerticals.length} ${plural(mapData.integrity.missingVerticals.length, 'vertical')}, ${mapData.integrity.missingSubtopics.length} ${plural(mapData.integrity.missingSubtopics.length, 'subtopic')} missing.`
     : null;
   const integrityDetail = !mapData.integrity.ok
     ? [

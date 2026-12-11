@@ -2,6 +2,7 @@ import { GoogleGenAI } from "@google/genai";
 import { hashValue, stripSettingsForKv } from "./kvPolicy";
 import { installLogRedactionGuard, redactSensitiveValue } from "../services/redaction";
 import { getSocrataRagChunksById, querySocrataRag } from "./socrataRagIndex";
+import { BLS_KEY_HEADER, buildBlsUpstream } from "../services/blsRequest";
 
 type KVNamespace = {
   get<T = string>(key: string, type?: "text" | "json" | "arrayBuffer" | "stream"): Promise<T | null>;
@@ -21,6 +22,8 @@ export interface Env {
   CENSUS_API_KEY?: string;
   /** api.stlouisfed.org key (FRED). Added to FRED requests that pass through the open-data proxy. */
   FRED_API_KEY?: string;
+  /** api.bls.gov registration key (BLS API v2). When set, BLS requests through the open-data proxy are sent with it; when not set they go keyless, as before. */
+  BLS_API_KEY?: string;
 }
 
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) => {
@@ -76,7 +79,7 @@ const getCorsHeaders = (origin: string | null, env: Env) => {
       ACCESS_JWT_HEADER,
       ACCESS_EMAIL_HEADER,
     ].join(", "),
-    "Access-Control-Expose-Headers": "ETag, X-Upstream-Content-Length, Retry-After, Retry-After-Ms, X-RateLimit-Reset-Tokens, X-RateLimit-Reset-Requests",
+    "Access-Control-Expose-Headers": "ETag, X-Upstream-Content-Length, X-BLS-Key, Retry-After, Retry-After-Ms, X-RateLimit-Reset-Tokens, X-RateLimit-Reset-Requests",
     "Vary": "Origin",
   };
 };
@@ -94,6 +97,7 @@ type RunConfig = {
   earlyStopNewSources: number;
   estimatedCallLatencyMs?: number;
   checkpointCountdownSeconds?: number;
+  checkpointAlwaysAsk?: boolean;
   priorityWeights?: {
     method?: {
       llm_method_discovery?: number;
@@ -406,6 +410,8 @@ const normalizeRunConfig = (rawConfig: unknown): RunConfig => {
   // Seconds the verification checkpoint dialog waits for an answer (default 120, at least 1).
   const rawCountdown = toNumber(base.checkpointCountdownSeconds, 120);
   const checkpointCountdownSeconds = rawCountdown >= 1 ? Math.floor(rawCountdown) : 120;
+  // "Always ask me": show the checkpoint dialog even when the Overseer says no (off unless saved as true).
+  const checkpointAlwaysAsk = base.checkpointAlwaysAsk === true;
 
   const normalizeWeight = (value: unknown, fallback: number) => clamp(toNumber(value, fallback), 0, 1);
   const rawPriority = (base.priorityWeights && typeof base.priorityWeights === "object")
@@ -446,6 +452,7 @@ const normalizeRunConfig = (rawConfig: unknown): RunConfig => {
     earlyStopNewSources,
     estimatedCallLatencyMs,
     checkpointCountdownSeconds,
+    checkpointAlwaysAsk,
     priorityWeights
   };
 };
@@ -672,7 +679,7 @@ export default {
     }
 
     if (url.pathname === "/api/places/status") {
-      return json({ configured: Boolean(env.GOOGLE_PLACES_API_KEY), census: Boolean(env.CENSUS_API_KEY), fred: Boolean(env.FRED_API_KEY) }, 200, corsHeaders);
+      return json({ configured: Boolean(env.GOOGLE_PLACES_API_KEY), census: Boolean(env.CENSUS_API_KEY), fred: Boolean(env.FRED_API_KEY), bls: Boolean((env.BLS_API_KEY || "").trim()) }, 200, corsHeaders);
     }
 
     if (url.pathname === "/api/places/search") {
@@ -786,14 +793,21 @@ export default {
         }
         targetUrl.searchParams.set("api_key", env.FRED_API_KEY);
       }
+      // BLS: with the BLS_API_KEY secret the request goes to the v2 API with "registrationkey" (in the
+      // POST body, never a URL); without it the keyless request is sent as before. The X-BLS-Key
+      // response header tells the app which happened, so the progress log can say so.
+      const bls = buildBlsUpstream(targetUrl, env.BLS_API_KEY);
       let upstream: Response;
       try {
-        upstream = await outboundFetch(targetUrl.toString(), { method: "GET", headers }, "open-data");
+        upstream = bls
+          ? await outboundFetch(bls.url, { method: bls.method, headers: { ...headers, ...bls.headers }, body: bls.body }, "open-data")
+          : await outboundFetch(targetUrl.toString(), { method: "GET", headers }, "open-data");
       } catch (_) {
         return json({ error: "Upstream fetch failed." }, 502, corsHeaders);
       }
 
       const responseHeaders = new Headers(corsHeaders);
+      if (bls) responseHeaders.set(BLS_KEY_HEADER, bls.keyUsed ? "used" : "not-set");
       const contentType = upstream.headers.get("content-type");
       if (contentType) responseHeaders.set("Content-Type", contentType);
       const cacheControl = upstream.headers.get("cache-control");

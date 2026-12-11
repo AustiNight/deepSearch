@@ -6,6 +6,8 @@
 // provider still refuses a request as too long, the part is split again. Nothing is truncated; a
 // part that cannot be read at all is reported loudly (log + report), never skipped in silence.
 
+import { plural } from "./plural";
+
 // Maximum INPUT tokens per request, from the model pages (checked 2026-12-11):
 //   https://developers.openai.com/api/docs/models/gpt-6.2-sol  "1,050,000 context window", "Maximum input tokens: 922,000"
 //   https://developers.openai.com/api/docs/models/gpt-6-luna   same figures
@@ -183,7 +185,7 @@ export const writeFromAllEvidence = async <T>(opts: {
   for (;;) {
     const total = totalOf(blocks);
     if (total <= budget) {
-      log(`SYNTHESIS: writer input is ${total.toLocaleString()} characters of evidence (about ${Math.ceil(total / CHARS_PER_TOKEN_ESTIMATE).toLocaleString()} tokens by estimate), sent to ${opts.model} in one request${info.chunked ? ` after condensing in ${info.parts} parts` : ""}.`, "info");
+      log(`SYNTHESIS: writer input is ${total.toLocaleString()} characters of evidence (about ${Math.ceil(total / CHARS_PER_TOKEN_ESTIMATE).toLocaleString()} tokens by estimate), sent to ${opts.model} in one request${info.chunked ? ` after condensing in ${info.parts} ${plural(info.parts, 'part')}` : ""}.`, "info");
       try {
         const result = await opts.writeFinal(blocks.map((b) => b.text).join(SEPARATOR), info.chunked ? { parts: info.parts, passes: info.passes } : null);
         return { result, info };
@@ -199,7 +201,7 @@ export const writeFromAllEvidence = async <T>(opts: {
     info.passes += 1;
     const parts = packBlocks(blocks, Math.max(MIN_PART_CHARS, budget - DIGEST_OVERHEAD));
     info.parts += parts.length;
-    log(`SYNTHESIS IN PARTS (pass ${info.passes}): ${total.toLocaleString()} characters of evidence (about ${Math.ceil(total / CHARS_PER_TOKEN_ESTIMATE).toLocaleString()} tokens) is more than one request to ${opts.model} can carry${opts.maxInputTokens ? ` (maximum input ${opts.maxInputTokens.toLocaleString()} tokens)` : ""}. Split into ${parts.length} parts; every part is read in full and condensed into evidence notes, then the report is written from all the notes. Nothing is truncated.`, "warning");
+    log(`SYNTHESIS IN PARTS (pass ${info.passes}): ${total.toLocaleString()} characters of evidence (about ${Math.ceil(total / CHARS_PER_TOKEN_ESTIMATE).toLocaleString()} tokens) is more than one request to ${opts.model} can carry${opts.maxInputTokens ? ` (maximum input ${opts.maxInputTokens.toLocaleString()} tokens)` : ""}. Split into ${parts.length} ${plural(parts.length, 'part')}; every part is read in full and condensed into evidence notes, then the report is written from all the notes. Nothing is truncated.`, "warning");
     const lostBefore = info.lostParts.length;
     const notes = await Promise.all(parts.map((part, i) => digestPart(part, i, parts.length, info.passes)));
     if (info.lostParts.length - lostBefore >= parts.length) {
@@ -210,7 +212,7 @@ export const writeFromAllEvidence = async <T>(opts: {
       text: `EVIDENCE NOTES, PART ${i + 1} OF ${parts.length} (condensed from: ${parts[i].labels.join("; ")})\n${text}`
     }));
     const nextTotal = totalOf(next);
-    log(`SYNTHESIS IN PARTS (pass ${info.passes}): ${parts.length} parts condensed from ${total.toLocaleString()} to ${nextTotal.toLocaleString()} characters.`, "info");
+    log(`SYNTHESIS IN PARTS (pass ${info.passes}): ${parts.length} ${plural(parts.length, 'part')} condensed from ${total.toLocaleString()} to ${nextTotal.toLocaleString()} characters.`, "info");
     if (nextTotal >= total) {
       throw new Error(`Synthesis failed: condensing the evidence did not make it shorter (${total.toLocaleString()} -> ${nextTotal.toLocaleString()} characters), so it cannot be fitted into ${opts.model}'s input limit. Nothing was truncated; no report was written from partial evidence.`);
     }
@@ -221,7 +223,7 @@ export const writeFromAllEvidence = async <T>(opts: {
 /** The report section that says how the evidence reached the writer when it did not fit in one request. */
 export const synthesisReportSection = (info: SynthesisInfo) => {
   const lines = [
-    `The evidence gathered in this run (${info.inputChars.toLocaleString()} characters, about ${info.estimatedInputTokens.toLocaleString()} tokens) was more than the writing model (${info.model}${info.maxInputTokens ? `, maximum input ${info.maxInputTokens.toLocaleString()} tokens` : ""}) accepts in one request. Nothing was truncated: the evidence was split into ${info.parts} parts over ${info.passes} pass${info.passes === 1 ? "" : "es"}, each part was read in full and condensed into evidence notes, and this report was written from all the notes.`
+    `The evidence gathered in this run (${info.inputChars.toLocaleString()} characters, about ${info.estimatedInputTokens.toLocaleString()} tokens) was more than the writing model (${info.model}${info.maxInputTokens ? `, maximum input ${info.maxInputTokens.toLocaleString()} tokens` : ""}) accepts in one request. Nothing was truncated: the evidence was split into ${info.parts} ${plural(info.parts, 'part')} over ${info.passes} pass${info.passes === 1 ? "" : "es"}, each part was read in full and condensed into evidence notes, and this report was written from all the notes.`
   ];
   if (info.contextRefusals > 0) lines.push(`The provider refused ${info.contextRefusals} request${info.contextRefusals === 1 ? "" : "s"} as too long; each was split and sent again.`);
   if (info.lostParts.length > 0) {
@@ -229,4 +231,119 @@ export const synthesisReportSection = (info: SynthesisInfo) => {
     info.lostParts.forEach((p) => lines.push(`- ${p.chars.toLocaleString()} characters from ${p.labels.join(", ")}: ${p.reason}`));
   }
   return { title: info.lostParts.length > 0 ? "How This Report Was Written (evidence missing)" : "How This Report Was Written", content: lines.map((line) => (line.startsWith("- ") ? line : `\n${line}\n`)).join("\n").trim(), sources: [] as string[] };
+};
+
+// ---------- Reading all the evidence for a judgement that is made per part (red-team critique) ----------
+
+export type PartsReadInfo = {
+  /** what read the evidence, for the log and the report (e.g. "red-team critique after round 2") */
+  what: string;
+  model: string;
+  inputChars: number;
+  estimatedInputTokens: number;
+  maxInputTokens: number | null;
+  /** false: everything went in one request */
+  chunked: boolean;
+  /** requests that read a part (a part the provider refused and that was split counts once per piece) */
+  parts: number;
+  /** requests the provider refused as too long (each was split and sent again) */
+  contextRefusals: number;
+  /** parts that could NOT be read (shown in the log and the report) */
+  lostParts: Array<{ labels: string[]; chars: number; reason: string }>;
+};
+
+/**
+ * Give ALL the evidence to a step that judges it: one request when it fits (`whole`); otherwise the
+ * evidence is split into parts at finding and paragraph boundaries and every part is judged on its
+ * own (`part`). A request the provider refuses as too long is halved and sent again. Nothing is
+ * truncated; a part that cannot be read at all is reported loudly and returned in `info.lostParts`.
+ * The caller combines the per-part results.
+ */
+export const readAllEvidenceInParts = async <R>(opts: {
+  /** log prefix in capitals, e.g. "RED TEAM" */
+  tag: string;
+  what: string;
+  model: string;
+  blocks: EvidenceBlock[];
+  /** characters one request may carry (null: unknown; send everything first) */
+  budgetChars: number | null;
+  /** characters of instructions that go with the evidence in each request */
+  overheadChars: number;
+  maxInputTokens: number | null;
+  whole: (input: string) => Promise<R>;
+  part: (part: EvidencePart, index: number, total: number) => Promise<R>;
+  log?: Log;
+}): Promise<{ whole: R | null; parts: Array<{ labels: string[]; chars: number; result: R }>; info: PartsReadInfo }> => {
+  const log: Log = opts.log || (() => {});
+  const { tag, model } = opts;
+  const total = opts.blocks.reduce((sum, b) => sum + b.text.length, 0) + Math.max(0, opts.blocks.length - 1) * SEPARATOR.length;
+  const tokens = (chars: number) => Math.ceil(chars / CHARS_PER_TOKEN_ESTIMATE).toLocaleString();
+  let budget = opts.budgetChars === null ? Number.POSITIVE_INFINITY : Math.max(MIN_PART_CHARS, opts.budgetChars - opts.overheadChars);
+  const info: PartsReadInfo = {
+    what: opts.what,
+    model,
+    inputChars: total,
+    estimatedInputTokens: Math.ceil((total + opts.overheadChars) / CHARS_PER_TOKEN_ESTIMATE),
+    maxInputTokens: opts.maxInputTokens,
+    chunked: false,
+    parts: 0,
+    contextRefusals: 0,
+    lostParts: []
+  };
+
+  if (total <= budget) {
+    log(`${tag}: input is ${total.toLocaleString()} characters of findings (about ${tokens(total)} tokens by estimate), sent to ${model} in one request.`, "info");
+    try {
+      return { whole: await opts.whole(opts.blocks.map((b) => b.text).join(SEPARATOR)), parts: [], info };
+    } catch (error) {
+      if (isAbort(error) || !isContextLengthError(error) || total <= MIN_PART_CHARS) throw error;
+      info.contextRefusals += 1;
+      budget = Math.max(MIN_PART_CHARS, Math.floor(total / 2));
+      log(`${tag}: the provider refused the input (${total.toLocaleString()} characters, about ${tokens(total)} tokens by estimate) as too long for ${model}. Nothing is cut: the findings are split into parts of at most ${budget.toLocaleString()} characters and every part is read in full.`, "warning");
+    }
+  }
+
+  info.chunked = true;
+  const parts = packBlocks(opts.blocks, budget);
+  log(`${tag} IN PARTS: ${total.toLocaleString()} characters of findings (about ${tokens(total)} tokens) is more than one request to ${model} can carry${opts.maxInputTokens ? ` (maximum input ${opts.maxInputTokens.toLocaleString()} tokens)` : ""}. Split into ${parts.length} part${parts.length === 1 ? "" : "s"} at finding and paragraph boundaries; every part is read in full and the results are combined. Nothing is truncated.`, "warning");
+
+  const read: Array<{ labels: string[]; chars: number; result: R }> = [];
+  const readPart = async (part: EvidencePart, index: number): Promise<void> => {
+    try {
+      const result = await opts.part(part, index, parts.length);
+      info.parts += 1;
+      read.push({ labels: part.labels, chars: part.text.length, result });
+    } catch (error) {
+      if (isAbort(error)) throw error;
+      if (isContextLengthError(error) && part.text.length > MIN_PART_CHARS) {
+        info.contextRefusals += 1;
+        const halves = packBlocks([{ label: part.labels.join(", "), text: part.text }], Math.ceil(part.text.length / 2) + 300);
+        log(`${tag}: the provider refused part ${index + 1} of ${parts.length} (${part.text.length.toLocaleString()} characters) as too long for ${model}; splitting it into ${halves.length} and sending each again. No evidence is dropped.`, "warning");
+        for (const half of halves) await readPart({ labels: part.labels, text: half.text }, index);
+        return;
+      }
+      const reason = error instanceof Error ? error.message : String(error);
+      info.lostParts.push({ labels: part.labels, chars: part.text.length, reason });
+      log(`${tag} EVIDENCE NOT READ: part ${index + 1} of ${parts.length} (${part.text.length.toLocaleString()} characters; from ${part.labels.join(", ")}) could not be read: ${reason}. It is NOT covered by this step; the report says so.`, "error");
+    }
+  };
+  await Promise.all(parts.map((part, i) => readPart(part, i)));
+  if (read.length === 0) {
+    throw new Error(`none of the ${parts.length} ${plural(parts.length, 'part')} of the findings could be read (${info.lostParts[info.lostParts.length - 1]?.reason || "unknown error"})`);
+  }
+  return { whole: null, parts: read, info };
+};
+
+/** The report section that says how the red team read the findings when they did not fit in one request. */
+export const partsReadReportSection = (infos: PartsReadInfo[]) => {
+  const lost = infos.reduce((sum, info) => sum + info.lostParts.length, 0);
+  const lines: string[] = [];
+  for (const info of infos) {
+    lines.push(`The ${info.what} had ${info.inputChars.toLocaleString()} characters of findings to read (about ${info.estimatedInputTokens.toLocaleString()} tokens), more than the model (${info.model}${info.maxInputTokens ? `, maximum input ${info.maxInputTokens.toLocaleString()} tokens` : ""}) accepts in one request. Nothing was truncated: the findings were read in ${info.parts} part${info.parts === 1 ? "" : "s"}, each in full, and the critiques of the parts were combined into one.${info.contextRefusals > 0 ? ` The provider refused ${info.contextRefusals} request${info.contextRefusals === 1 ? "" : "s"} as too long; each was split and sent again.` : ""}`);
+    if (info.lostParts.length > 0) {
+      lines.push(`FINDINGS THE RED TEAM DID NOT READ (${info.what}): ${info.lostParts.length} part${info.lostParts.length === 1 ? "" : "s"} could not be read, so gaps or conflicts in ${info.lostParts.length === 1 ? "it" : "them"} were not looked for:`);
+      info.lostParts.forEach((p) => lines.push(`- ${p.chars.toLocaleString()} characters from ${p.labels.join(", ")}: ${p.reason}`));
+    }
+  }
+  return { title: lost > 0 ? "How The Red Team Read The Findings (some not read)" : "How The Red Team Read The Findings", content: lines.map((line) => (line.startsWith("- ") ? line : `\n${line}\n`)).join("\n").trim(), sources: [] as string[] };
 };

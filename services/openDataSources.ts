@@ -3,6 +3,7 @@
 // matching record (full pagination), writes a cited summary for the planner and the report, and
 // attaches every row as a download. Failures are loud: they go to the run log and the report.
 
+import { plural } from "./plural";
 import type { NormalizedSource } from "../types";
 import { apiFetch } from "./apiClient";
 import { fetchJsonWithRetry } from "./openDataHttp";
@@ -10,6 +11,7 @@ import { socrataFetchAll, formatFetchCount } from "./openDataPaging";
 import type { OpenDataAttachment } from "./dallasEvidencePack";
 import { recordPlacesCall } from "./usageLedger";
 import { placeRowFromApi, type PlaceRow } from "./placesRetention";
+import { BLS_KEY_HEADER, BLS_YEARS_PER_REQUEST } from "./blsRequest";
 
 export type SourceRunContext = {
   questionType: string;
@@ -227,7 +229,7 @@ const federalRegister: SourceAdapter = {
     const complete = expected === undefined || rows.length >= expected;
     return result("federal_register", federalRegister.label, {
       findingsText: [
-        `Federal Register search "${term}" (${firstUrl}): ${formatFetchCount({ fetched: rows.length, expected, complete })} in ${pages} page(s)${complete ? "" : " - the API stops paging before the full count (it serves at most 10,000 results per search); narrow the term to see the rest"}.`,
+        `Federal Register search "${term}" (${firstUrl}): ${formatFetchCount({ fetched: rows.length, expected, complete })} in ${pages} ${plural(pages, 'page')}${complete ? "" : " - the API stops paging before the full count (it serves at most 10,000 results per search); narrow the term to see the rest"}.`,
         `By type: ${countBy(rows, (r) => str(r.type))}`,
         `By year: ${countBy(rows, (r) => str(r.publication_date).slice(0, 4))}`,
         `Newest 25 (all ${rows.length} attached):`,
@@ -282,7 +284,7 @@ const cpsc: SourceAdapter = {
     const list = Array.isArray(rows) ? rows : [];
     return result("cpsc_recalls", cpsc.label, {
       findingsText: [
-        `CPSC recalls (${url}): ${list.length} records; by year: ${countBy(list, (r) => str(r.RecallDate).slice(0, 4))}`,
+        `CPSC recalls (${url}): ${list.length} ${plural(list.length, 'record')}; by year: ${countBy(list, (r) => str(r.RecallDate).slice(0, 4))}`,
         `Newest 25 (all ${list.length} attached):`,
         ...list.sort((a, b) => str(b.RecallDate).localeCompare(str(a.RecallDate))).slice(0, 25).map((r) => `- ${str(r.RecallDate).slice(0, 10)} #${r.RecallNumber} ${r.Title} ${r.URL || ""}`)
       ].join("\n"),
@@ -374,18 +376,65 @@ const bls: SourceAdapter = {
   label: "US Bureau of Labor Statistics time series",
   use: "US prices (CPI), employment, wages, unemployment by series id.",
   params: '{ "seriesId": "e.g. CUUR0000SA0 (CPI-U) or LNS14000000 (unemployment rate)" }',
-  run: async (params) => {
+  // The Worker sends the request with its BLS_API_KEY secret when one is set (v2 API, 20 years per
+  // request) and without a key when not (as before: latest 3 years, and BLS may refuse Cloudflare's
+  // shared addresses with HTTP 429). Its X-BLS-Key response header says which happened.
+  run: async (params, ctx) => {
     const id = str(params.seriesId);
     const url = `https://api.bls.gov/publicAPI/v2/timeseries/data/${encodeURIComponent(id)}`;
-    const data = await getJson<any>(url);
-    if (data?.status !== "REQUEST_SUCCEEDED") throw new Error(`BLS: ${(data?.message || []).join(" ") || data?.status}`);
-    const series = data?.Results?.series?.[0];
-    const rows: any[] = series?.data || [];
+    const thisYear = new Date().getUTCFullYear();
+    const windowFor = (n: number) => ({ start: thisYear - (n + 1) * BLS_YEARS_PER_REQUEST + 1, end: thisYear - n * BLS_YEARS_PER_REQUEST });
+    const fetchWindow = (w: { start: number; end: number }) => fetchJsonWithRetry<any>(`${url}?startyear=${w.start}&endyear=${w.end}`, { retries: 2, minDelayMs: 400 }, { portalUrl: "https://api.bls.gov" });
+    const notProcessed = (data: any) => (data?.status !== "REQUEST_SUCCEEDED" ? (data?.message || []).join(" ") || String(data?.status || "no status in the response") : "");
+
+    const first = await fetchWindow(windowFor(0));
+    const keyState = first.headers.get(BLS_KEY_HEADER);
+    if (keyState === "not-set") {
+      ctx.log(`BLS: no BLS_API_KEY is set on the Worker, so this request for ${id} went to BLS without a key. BLS may refuse keyless requests from Cloudflare's shared addresses (HTTP 429), and without a key it returns only the latest 3 years. To fix: register for a free key at https://data.bls.gov/registrationEngine/ and set it as the Worker secret BLS_API_KEY.`, "warning");
+    }
+    if (!first.ok) throw new Error(`BLS: ${(first as any).error || `HTTP ${first.status}`}${keyState === "not-set" && first.status === 429 ? " (BLS refused the request; no BLS_API_KEY is set on the Worker)" : ""}`);
+    const firstProblem = notProcessed(first.data);
+    if (firstProblem) throw new Error(`BLS: ${firstProblem}`);
+
+    const rows: any[] = [...(first.data?.Results?.series?.[0]?.data || [])];
+    const notes: string[] = [...(first.data?.message || [])];
+    let coverage = "";
+    let incomplete = "";
+    if (keyState === "used") {
+      // Full series: older 20-year windows until one holds no observations.
+      let requests = 1;
+      let emptyWindow: { start: number; end: number } | null = null;
+      for (let n = 1; ; n += 1) {
+        const w = windowFor(n);
+        if (w.end < 1) break;
+        const res = await fetchWindow(w);
+        requests += 1;
+        const problem = !res.ok ? ((res as any).error || `HTTP ${res.status}`) : notProcessed(res.data);
+        if (problem) {
+          incomplete = `INCOMPLETE: the request for ${w.start}-${w.end} failed (${problem}); observations before ${w.end + 1} are missing`;
+          ctx.log(`BLS: INCOMPLETE SERIES ${id}: the request for ${w.start}-${w.end} failed (${problem}). Observations before ${w.end + 1} are missing from this run.`, "error");
+          break;
+        }
+        const older: any[] = res.data?.Results?.series?.[0]?.data || [];
+        if (older.length === 0) { emptyWindow = w; break; }
+        rows.push(...older);
+        notes.push(...(res.data?.message || []));
+      }
+      const years = rows.map((r) => Number(r.year)).filter(Number.isFinite);
+      const span = years.length ? `, ${Math.min(...years)}-${Math.max(...years)}` : "";
+      coverage = `${span} (fetched with a BLS key, ${BLS_YEARS_PER_REQUEST} years per request, ${incomplete ? "not complete: see below" : `back to the first ${BLS_YEARS_PER_REQUEST} years with no observations`})`;
+      ctx.log(`BLS: ${id} fetched with the Worker's BLS_API_KEY (v2 API): ${rows.length} ${plural(rows.length, 'observation')}${span}, in ${requests} ${plural(requests, 'request')} of ${BLS_YEARS_PER_REQUEST} years each${emptyWindow ? `; stopped at ${emptyWindow.start}-${emptyWindow.end}, the first ${BLS_YEARS_PER_REQUEST} years with no observations` : ""}.`, incomplete ? "warning" : "info");
+    } else {
+      coverage = " (fetched WITHOUT a key: BLS serves only the latest 3 years; set the Worker secret BLS_API_KEY for the full series)";
+    }
+    const uniqueNotes = Array.from(new Set(notes));
     return result("bls", bls.label, {
       findingsText: [
-        `BLS series ${id} (${url}): ${rows.length} observations (the keyless API serves the latest 3 years; a free BLS key would return up to 20 years per request).`,
+        `BLS series ${id} (${url}): ${rows.length} ${plural(rows.length, 'observation')}${coverage}.`,
+        ...(incomplete ? [incomplete] : []),
+        ...(rows.length > 24 ? [`Latest 24 shown here; all ${rows.length} are in the attachment.`] : []),
         ...rows.slice(0, 24).map((r) => `- ${r.year} ${r.periodName}: ${r.value}${r.latest === "true" ? " (latest)" : ""}`),
-        ...(data?.message?.length ? [`BLS notes: ${data.message.join(" ")}`] : [])
+        ...(uniqueNotes.length ? [`BLS notes: ${uniqueNotes.join(" ")}`] : [])
       ].join("\n"),
       sources: [src(`https://data.bls.gov/timeseries/${id}`, `BLS ${id}`)],
       attachments: [{ name: `BLS ${id}`, datasetId: `bls-${id}`, sourceUrl: url, query: id, fetched: rows.length, rows }]
@@ -408,7 +457,7 @@ const fred: SourceAdapter = {
     }
     const obs: any[] = res.data?.observations || [];
     return result("fred", fred.label, {
-      findingsText: [`FRED ${id} (https://fred.stlouisfed.org/series/${id}): ${obs.length} observations; latest 24:`, ...obs.slice(-24).map((o) => `- ${o.date}: ${o.value}`)].join("\n"),
+      findingsText: [`FRED ${id} (https://fred.stlouisfed.org/series/${id}): ${obs.length} ${plural(obs.length, 'observation')}; latest 24:`, ...obs.slice(-24).map((o) => `- ${o.date}: ${o.value}`)].join("\n"),
       sources: [src(`https://fred.stlouisfed.org/series/${id}`, `FRED ${id}`)],
       attachments: [{ name: `FRED ${id}`, datasetId: `fred-${id}`, sourceUrl: `https://fred.stlouisfed.org/series/${id}`, query: id, fetched: obs.length, expected: res.data?.count, rows: obs }]
     });
@@ -565,13 +614,13 @@ const googlePlaces: SourceAdapter = {
       places.push(...(body?.places || []));
       pageToken = body?.nextPageToken || "";
     } while (pageToken);
-    ctx.log(`Google Places: ${calls} Text Search request(s) (Enterprise SKU, $0.035 each at list price) returned ${places.length} places for "${textQuery}".`);
+    ctx.log(`Google Places: ${calls} Text Search ${plural(calls, 'request')} (Enterprise SKU, $0.035 each at list price) returned ${places.length} places for "${textQuery}".`);
     const fetchedAt = new Date().toISOString();
     // each row carries its own fetch time: the 30-day rule (placesRetention.ts) works per business
     const rows = places.map((p) => placeRowFromApi(p, fetchedAt));
     return result("google_places", googlePlaces.label, {
       findingsText: [
-        `GOOGLE PLACES (${GOOGLE_ATTRIBUTION}; fetched ${fetchedAt}) for "${textQuery}": ${rows.length} places in ${calls} request(s). Cite each place by its Google Maps link and write "(Google Maps)" next to Google data.`,
+        `GOOGLE PLACES (${GOOGLE_ATTRIBUTION}; fetched ${fetchedAt}) for "${textQuery}": ${rows.length} places in ${calls} ${plural(calls, 'request')}. Cite each place by its Google Maps link and write "(Google Maps)" next to Google data.`,
         ...rows.map((r) => `- ${r.name} | ${r.type || ""} | ${r.address} | phone ${r.phone || "not listed"} | rating ${r.rating ?? "n/a"} (${r.ratingCount ?? 0} reviews) | ${r.status} | hours: ${r.hours || "not listed"} | website ${r.website || "none"} | ${r.googleMapsUri}`)
       ].join("\n"),
       sources: rows.map((r) => src(r.googleMapsUri || `https://www.google.com/maps/place/?q=place_id:${r.placeId}`, `${r.name} (Google Maps)`)),
@@ -699,7 +748,7 @@ export const runAddressContextSources = async (address: string, ctx: SourceRunCo
         sources: [src(floodUrl, "FEMA NFHL (Esri Living Atlas)"), src("https://msc.fema.gov/portal/home", "FEMA Flood Map Service Center")],
         attachments: [{ name: "FEMA flood zone at the address", datasetId: "fema-nfhl", sourceUrl: floodUrl, query: `${y},${x}`, fetched: zones.length, expected: zones.length, rows: zones }]
       }));
-      ctx.log(`Address context: FEMA flood layer returned ${zones.length} zone(s) at the address.`);
+      ctx.log(`Address context: FEMA flood layer returned ${zones.length} ${plural(zones.length, 'zone')} at the address.`);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       ctx.log(`OPEN DATA FAILED: FEMA flood zone lookup: ${message}`, "error");

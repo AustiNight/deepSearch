@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { countOf } from '../services/plural';
 import type { VerificationCheckpointPrompt } from '../types';
 import { formatUsd } from '../services/usageLedger';
 
@@ -79,8 +80,15 @@ export const CheckpointDialog: React.FC<Props> = ({ prompt, onApprove, onStop })
         <div className="absolute top-0 left-0 w-full h-1 bg-cyber-blue rounded-t-lg" />
         <div className="px-4 pt-5 pb-3 border-b border-gray-800 shrink-0">
           <h2 id="checkpoint-title" className="text-base sm:text-lg font-bold font-mono text-white leading-snug">
-            The Overseer thinks another round of sleuth work may be worth it — but it's your dime
+            {prompt.overseerSaysNo
+              ? "The Overseer thinks another round of sleuth work is NOT worth it — but it's your dime"
+              : "The Overseer thinks another round of sleuth work may be worth it — but it's your dime"}
           </h2>
+          {prompt.overseerSaysNo && (
+            <p className="text-[11px] font-mono text-yellow-300 mt-1" data-testid="checkpoint-always-ask-note">
+              You are asked anyway because "Always ask me" is on in Settings.
+            </p>
+          )}
           <p className="text-[11px] font-mono text-gray-400 mt-1">
             Research is paused after round {prompt.round}. Nothing is being searched or billed while this is open.
           </p>
@@ -131,7 +139,7 @@ export const CheckpointDialog: React.FC<Props> = ({ prompt, onApprove, onStop })
             )}
           </section>
           <p className="text-[11px] font-mono text-gray-400" data-testid="checkpoint-counts">
-            {prompt.counts.confirmedFacts} of {prompt.counts.facts} facts confirmed on a source page · {prompt.counts.pooledFacts} facts would be checked by {prompt.queries.length} search{prompt.queries.length === 1 ? '' : 'es'} · {prompt.counts.views} attributed views · {prompt.counts.disputedGroups} disputed
+            {prompt.counts.confirmedFacts} of {countOf(prompt.counts.facts, 'fact')} confirmed on a source page · {countOf(prompt.counts.pooledFacts, 'fact')} would be checked by {countOf(prompt.queries.length, 'search')} · {countOf(prompt.counts.views, 'attributed view')} · {prompt.counts.disputedGroups} disputed
           </p>
           <details className="border border-gray-800 rounded">
             <summary className="cursor-pointer px-2 py-1.5 text-[11px] font-mono text-gray-300 focus:outline-none focus:ring-1 focus:ring-cyber-blue rounded">

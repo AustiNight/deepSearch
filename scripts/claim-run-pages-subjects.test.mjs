@@ -164,7 +164,7 @@ const pdfUrl = "https://unfccc.example/decision.pdf";
   const line = (re) => log.find((m) => re.test(m)) || "";
   assert.match(line(/^Claim check:/), /^Claim check: 1 of 5 claims confirmed \(1 on another page already fetched this run,/);
   assert.match(line(/^RUN PAGES:/), /^RUN PAGES: 1 of 4 unconfirmed facts confirmed on other pages already fetched this run \(2 pages checked; no new search\): Climate finance goal annual amount on https:\/\/wire\.example\/other$/);
-  assert.equal(line(/^NEUTRAL CHECK GROUPS:/), 'NEUTRAL CHECK GROUPS: 3 facts, 3 distinct subjects, grouped by subject words into 1 searches. Merged: "COP31" <- "COP31 location", "COP31 summit"');
+  assert.equal(line(/^NEUTRAL CHECK GROUPS:/), 'NEUTRAL CHECK GROUPS: 3 facts, 3 distinct subjects, grouped by subject words into 1 search. Merged: "COP31" <- "COP31 location", "COP31 summit"');
   assert.equal(searches.length, 2, "the L1 search and one neutral search for the three COP31 facts");
   assert.match(searches[1], /COP31 dates, location city, summit host country/);
   assert.ok(!/Antalya|Turkey|November/.test(searches[1].split("Find these facts")[0]), "the neutral query names no value");

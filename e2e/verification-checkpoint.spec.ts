@@ -74,6 +74,15 @@ const installMocks = async (page: Page, scenario: Scenario): Promise<Recorder> =
         return reply(JSON.stringify(verdict));
       }
       if (/"Red Team" Critic/.test(input)) {
+        // findings longer than one request: each part is critiqued, then the part critiques are combined
+        if (/CRITIQUES OF THE PARTS/.test(input)) {
+          note('critique-combine');
+          return reply(JSON.stringify({ isExhaustive: true, gapAnalysis: 'combined: no gaps', gaps: [], removed: [] }));
+        }
+        if (/This is PART \d+ OF \d+/.test(input)) {
+          note('critique-part');
+          return reply(JSON.stringify({ isExhaustive: true, gapAnalysis: 'part read: no gaps', established: 'Forty-one signatory states (https://wire.example/zephyr).', gaps: [] }));
+        }
         note('critique');
         critiques += 1;
         const gaps = critiques === 1 ? (scenario.gapsAfterRound1 || []) : [];
@@ -135,8 +144,8 @@ const NO: Verdict = {
   skip: []
 };
 
-const start = async (page: Page, options: { countdownSeconds?: number } = {}) => {
-  await page.addInitScript((countdown) => {
+const start = async (page: Page, options: { countdownSeconds?: number; alwaysAsk?: boolean } = {}) => {
+  await page.addInitScript(({ countdown, alwaysAsk }) => {
     // keep every progress-log line (the log panel is replaced by the report when the run ends)
     (window as any).__logLines = [];
     new MutationObserver((mutations) => {
@@ -148,13 +157,13 @@ const start = async (page: Page, options: { countdownSeconds?: number } = {}) =>
     }).observe(document, { childList: true, subtree: true });
     try {
       window.localStorage.setItem('overseer_provider', 'openai');
-      if (countdown) {
+      if (countdown || alwaysAsk) {
         const key = 'overseer_run_config';
         const current = JSON.parse(window.localStorage.getItem(key) || '{}');
-        window.localStorage.setItem(key, JSON.stringify({ ...current, checkpointCountdownSeconds: countdown }));
+        window.localStorage.setItem(key, JSON.stringify({ ...current, ...(countdown ? { checkpointCountdownSeconds: countdown } : {}), ...(alwaysAsk ? { checkpointAlwaysAsk: true } : {}) }));
       }
     } catch (_) { /* ignore */ }
-  }, options.countdownSeconds || 0);
+  }, { countdown: options.countdownSeconds || 0, alwaysAsk: options.alwaysAsk === true });
   await page.goto('/');
   await page.getByTestId('search-input').fill(QUESTION);
   await page.getByTestId('start-search').click();
@@ -183,7 +192,7 @@ test.describe('verification checkpoint', () => {
     const researchSearches = countKind(rec, 'research-search');
     expect(researchSearches).toBeGreaterThanOrEqual(2);
     await expect(page.getByTestId('checkpoint-estimate')).toHaveText(/^about \$0\.02$/);
-    await expect(page.getByTestId('checkpoint-estimate-basis')).toContainText(`1 searches x $0.02 (average of the ${researchSearches} research searches run so far in this run`);
+    await expect(page.getByTestId('checkpoint-estimate-basis')).toContainText(`1 search x $0.02 (average of the ${researchSearches} research searches run so far in this run`);
     await expect(page.getByTestId('checkpoint-countdown')).toContainText('= stop and write the report');
     await expect(page.getByTestId('checkpoint-remaining')).toHaveText(/^(2:00|1:5\d)$/);
     await expect(page.getByTestId('checkpoint-queries')).toContainText('Zephyr Accord signing date and city');
@@ -344,7 +353,7 @@ test.describe('verification checkpoint', () => {
     await expect(page.getByTestId('checkpoint-overseer-error')).toContainText("The Overseer's judgement call failed");
     await expect(page.getByTestId('checkpoint-overseer-error')).toContainText('mock overseer outage');
     // the estimate now uses the verification search measured in round 1
-    await expect(page.getByTestId('checkpoint-estimate-basis')).toContainText('average of the 1 verification searches already run in this run');
+    await expect(page.getByTestId('checkpoint-estimate-basis')).toContainText('average of the 1 verification search already run in this run');
     // facts searched in round 1 are not asked for again
     await expect(page.getByTestId('checkpoint-queries')).not.toContainText('signing date');
     await page.getByTestId('checkpoint-stop').click();
@@ -380,6 +389,66 @@ test.describe('verification checkpoint', () => {
     await expect(field).toHaveValue('120');
     await expect(page.getByText('VERIFICATION CHECKPOINT', { exact: true })).toBeVisible();
   });
+
+  test('"Always ask me" is a visible setting next to the countdown, off by default', async ({ page }) => {
+    await installMocks(page, { verdicts: [NO] });
+    await page.goto('/');
+    await page.getByTitle('Configure API Key').click();
+    const box = page.getByTestId('checkpoint-always-ask-setting');
+    await box.scrollIntoViewIfNeeded();
+    await expect(box).toBeVisible();
+    await expect(box).not.toBeChecked();
+    await expect(page.getByText('ALWAYS ASK ME', { exact: true })).toBeVisible();
+    await box.check();
+    await expect(box).toBeChecked();
+  });
+
+  test('"Always ask me" ON: an Overseer "no" still opens the dialog with its reasoning; "Approve more" runs the searches', async ({ page }) => {
+    const rec = await installMocks(page, { verdicts: [NO] });
+    await start(page, { alwaysAsk: true });
+
+    const dialog = page.getByTestId('checkpoint-dialog');
+    await expect(dialog).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByRole('heading', { name: /The Overseer thinks another round of sleuth work is NOT worth it — but it's your dime/ })).toBeVisible();
+    await expect(page.getByTestId('checkpoint-always-ask-note')).toContainText('"Always ask me" is on');
+    await expect(page.getByTestId('checkpoint-reasoning')).toContainText('The confirmed signatory count answers the main question');
+    await expect(page.getByTestId('checkpoint-estimate')).toHaveText(/^about \$0\.\d+$/);
+    await expect(page.getByTestId('checkpoint-estimate-basis')).toContainText(/\d+ search(es)? x \$0\.02/);
+    await expect(page.getByTestId('checkpoint-remaining')).toHaveText(/^(2:00|1:5\d)$/);
+    const queryCount = await page.getByTestId('checkpoint-queries').locator('li').count();
+    expect(queryCount).toBeGreaterThanOrEqual(1);
+    // paused: nothing is searched while the dialog is open
+    const before = rec.calls.length;
+    await page.waitForTimeout(1500);
+    expect(rec.calls.length).toBe(before);
+    expect(countKind(rec, 'check-search')).toBe(0);
+
+    await page.getByTestId('checkpoint-approve').click();
+    await expect(page.getByText('Zephyr Accord: what was signed').first()).toBeVisible({ timeout: 60_000 });
+    expect(countKind(rec, 'check-search')).toBe(queryCount);
+    expect(rec.calls.find((c) => c.kind === 'overseer')!.input).toContain('The user has chosen to be asked either way');
+    const log = await logText(page);
+    expect(log).toContain('gate 1: the Overseer says another verification round is NOT worth its cost');
+    expect(log).toContain('"Always ask me" is on, so the decision goes to the user');
+    expect(log).toContain('gate 2: the user approved the round');
+    const body = await page.locator('body').innerText();
+    expect(body).toContain('another round of verification searches is NOT worth its cost. Its reasoning: The confirmed signatory count answers the main question');
+    expect(body).toContain('The user was asked anyway, because the "Always ask me" setting is on. Decision: the user approved the round.');
+  });
+
+  test('"Always ask me" ON: no answer before the countdown ends stops the run and writes the report', async ({ page }) => {
+    const rec = await installMocks(page, { verdicts: [NO] });
+    await start(page, { alwaysAsk: true, countdownSeconds: 4 });
+
+    const dialog = page.getByTestId('checkpoint-dialog');
+    await expect(dialog).toBeVisible({ timeout: 60_000 });
+    await expect(dialog).toBeHidden({ timeout: 15_000 });
+    await expect(page.getByText('Zephyr Accord: what was signed').first()).toBeVisible({ timeout: 60_000 });
+    expect(countKind(rec, 'check-search')).toBe(0);
+    expect(await logText(page)).toContain('gate 2: no answer in 4s');
+    const body = await page.locator('body').innerText();
+    expect(body).toContain('The user was asked anyway, because the "Always ask me" setting is on. Decision: nobody answered within 4 seconds, so the run stopped and wrote the report.');
+  });
 });
 
 test.describe('PHASE 4 synthesis longer than the model accepts', () => {
@@ -403,5 +472,28 @@ test.describe('PHASE 4 synthesis longer than the model accepts', () => {
     const body = await page.locator('body').innerText();
     expect(body).toContain('How This Report Was Written');
     expect(body).toContain('Nothing was truncated');
+  });
+
+  test('red-team critique: findings longer than the model accepts are read in parts and combined, and the log and report say so', async ({ page }) => {
+    // every research result carries 30,000 characters; the mocked provider refuses inputs over 40,000
+    const rec = await installMocks(page, { verdicts: [YES, NO], contextLimitChars: 40_000, paddingChars: 30_000 });
+    await start(page);
+    await expect(page.getByTestId('checkpoint-dialog')).toBeVisible({ timeout: 60_000 });
+    await page.getByTestId('checkpoint-approve').click();
+
+    await expect(page.getByText('Zephyr Accord: what was signed').first()).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByTestId('run-error-banner')).toHaveCount(0);
+    expect(countKind(rec, 'critique-part')).toBeGreaterThanOrEqual(2);
+    expect(countKind(rec, 'critique-combine')).toBe(1);
+    // every research result was read in full by some part of the critique
+    const critiqued = rec.calls.filter((c) => c.kind === 'critique-part').map((c) => c.input).join('\n');
+    expect((critiqued.match(/Background sentence carrying no new fact\. /g) || []).length).toBeGreaterThanOrEqual(2 * Math.ceil(30_000 / 42));
+    const log = await logText(page);
+    expect(log).toContain('RED TEAM: the provider refused the input');
+    expect(log).toMatch(/RED TEAM IN PARTS: [\d,]+ characters of findings/);
+    expect(log).toMatch(/RED TEAM IN PARTS: \d+ part critiques listed 0 gaps in all; combined into 0\./);
+    const body = await page.locator('body').innerText();
+    expect(body).toContain('How The Red Team Read The Findings');
+    expect(body).toContain('the critiques of the parts were combined into one');
   });
 });
