@@ -371,6 +371,13 @@ const worldBank: SourceAdapter = {
   }
 };
 
+/**
+ * Retries for BLS requests sent with the key. Seen live (2026-12-11): BLS answers 429 "Requests Per
+ * Second Limit Exceeded" to Cloudflare's shared addresses now and then even with a key, and the
+ * same request succeeds seconds later. Waits double from minDelayMs: 1+2+4+8+16+32 s.
+ */
+export const blsKeyedRetry = { retries: 6, minDelayMs: 1000 };
+
 const bls: SourceAdapter = {
   id: "bls",
   label: "US Bureau of Labor Statistics time series",
@@ -384,15 +391,20 @@ const bls: SourceAdapter = {
     const url = `https://api.bls.gov/publicAPI/v2/timeseries/data/${encodeURIComponent(id)}`;
     const thisYear = new Date().getUTCFullYear();
     const windowFor = (n: number) => ({ start: thisYear - (n + 1) * BLS_YEARS_PER_REQUEST + 1, end: thisYear - n * BLS_YEARS_PER_REQUEST });
-    const fetchWindow = (w: { start: number; end: number }) => fetchJsonWithRetry<any>(`${url}?startyear=${w.start}&endyear=${w.end}`, { retries: 2, minDelayMs: 400 }, { portalUrl: "https://api.bls.gov" });
+    const fetchWindow = (w: { start: number; end: number }, retry = blsKeyedRetry) => fetchJsonWithRetry<any>(`${url}?startyear=${w.start}&endyear=${w.end}`, { retries: retry.retries, minDelayMs: retry.minDelayMs }, { portalUrl: "https://api.bls.gov" });
     const notProcessed = (data: any) => (data?.status !== "REQUEST_SUCCEEDED" ? (data?.message || []).join(" ") || String(data?.status || "no status in the response") : "");
 
-    const first = await fetchWindow(windowFor(0));
+    // The first request is retried as it always was (it may be keyless); the header then says whether the key was used.
+    let first = await fetchWindow(windowFor(0), { retries: 2, minDelayMs: 400 });
     const keyState = first.headers.get(BLS_KEY_HEADER);
+    if (!first.ok && first.status === 429 && keyState === "used") {
+      ctx.log(`BLS: BLS refused the first request for ${id} with HTTP 429 even though the Worker sent its BLS_API_KEY (BLS limits requests per second, and Cloudflare's addresses are shared). Sending it again for up to about a minute.`, "warning");
+      first = await fetchWindow(windowFor(0));
+    }
     if (keyState === "not-set") {
       ctx.log(`BLS: no BLS_API_KEY is set on the Worker, so this request for ${id} went to BLS without a key. BLS may refuse keyless requests from Cloudflare's shared addresses (HTTP 429), and without a key it returns only the latest 3 years. To fix: register for a free key at https://data.bls.gov/registrationEngine/ and set it as the Worker secret BLS_API_KEY.`, "warning");
     }
-    if (!first.ok) throw new Error(`BLS: ${(first as any).error || `HTTP ${first.status}`}${keyState === "not-set" && first.status === 429 ? " (BLS refused the request; no BLS_API_KEY is set on the Worker)" : ""}`);
+    if (!first.ok) throw new Error(`BLS: ${(first as any).error || `HTTP ${first.status}`}${keyState === "not-set" && first.status === 429 ? " (BLS refused the request; no BLS_API_KEY is set on the Worker)" : ""}${keyState === "used" && first.status === 429 ? " (BLS refused every attempt even with the Worker's BLS_API_KEY: its requests-per-second limit, hit from Cloudflare's shared addresses)" : ""}`);
     const firstProblem = notProcessed(first.data);
     if (firstProblem) throw new Error(`BLS: ${firstProblem}`);
 

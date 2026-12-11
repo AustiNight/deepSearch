@@ -9,7 +9,9 @@ import assert from "node:assert/strict";
 process.env.PROXY_BASE_URL = "https://app.local";
 
 const { buildBlsUpstream, BLS_KEY_HEADER, BLS_YEARS_PER_REQUEST } = await import("../services/blsRequest.ts");
-const { OPEN_DATA_SOURCES } = await import("../services/openDataSources.ts");
+const { OPEN_DATA_SOURCES, blsKeyedRetry } = await import("../services/openDataSources.ts");
+assert.deepEqual(blsKeyedRetry, { retries: 6, minDelayMs: 1000 }, "keyed requests are retried for about a minute (1+2+4+8+16+32 s)");
+blsKeyedRetry.minDelayMs = 1; // tests do not wait
 const worker = (await import("../workers/worker.ts")).default;
 
 const FAKE_KEY = "0123456789abcdef0123456789abcdef"; // not a real key
@@ -185,6 +187,31 @@ const NO_KEY_LINE = /^warning: BLS: no BLS_API_KEY is set on the Worker, so this
   assert.equal(result.attachments[0].rows.length, 240);
   assert.ok(log.some((l) => new RegExp(`^error: BLS: INCOMPLETE SERIES CUUR0000SA0: the request for ${YEAR - 39}-${YEAR - 20} failed \\(HTTP 500\\)\\. Observations before ${YEAR - 19} are missing from this run\\.$`).test(l)), log.join("\n"));
   assert.match(result.findingsText, new RegExp(`INCOMPLETE: the request for ${YEAR - 39}-${YEAR - 20} failed \\(HTTP 500\\); observations before ${YEAR - 19} are missing`));
+}
+
+// 3f. key set, BLS answers 429 "Requests Per Second Limit Exceeded" now and then (seen live on 2026-12-11 from
+//     Cloudflare's shared addresses even with the key): the request is sent again until it is answered
+{
+  const refusals = new Map();
+  const requests = mockProxy((target) => {
+    const start = Number(target.searchParams.get("startyear"));
+    const end = Number(target.searchParams.get("endyear"));
+    const seen = refusals.get(start) || 0;
+    refusals.set(start, seen + 1);
+    if (seen < 4) return new Response("BLS API Requests Per Second Limit Exceeded", { status: 429, headers: { [BLS_KEY_HEADER]: "used" } });
+    return blsResponse(start >= YEAR - 39 ? observations(start, end) : [], { keyHeader: "used" });
+  });
+  const { result, log } = await quiet(runBls);
+  assert.equal(result.attachments[0].rows.length, 480, "both windows with data arrived in full despite the refusals");
+  assert.ok(!/INCOMPLETE/.test(result.findingsText));
+  assert.equal(requests.length, 3 * 5, "each of the 3 windows: 4 refusals, then the answer");
+  assert.equal(log.filter((l) => /^warning: BLS: BLS refused the first request for CUUR0000SA0 with HTTP 429 even though the Worker sent its BLS_API_KEY \(BLS limits requests per second, and Cloudflare's addresses are shared\)\. Sending it again for up to about a minute\.$/.test(l)).length, 1, log.join("\n"));
+}
+
+// 3g. key set and BLS keeps refusing: the error says so plainly
+{
+  mockProxy(() => new Response("BLS API Requests Per Second Limit Exceeded", { status: 429, headers: { [BLS_KEY_HEADER]: "used" } }));
+  await quiet(() => assert.rejects(runBls(), /^Error: BLS: HTTP 429 \(BLS refused every attempt even with the Worker's BLS_API_KEY: its requests-per-second limit, hit from Cloudflare's shared addresses\)$/));
 }
 
 // 3e. key set but BLS does not process the request (bad key, daily limit): the reason BLS gave is the error
