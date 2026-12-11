@@ -8,7 +8,7 @@ const TS_EXTENSIONS = new Set([".ts", ".tsx"]);
 export async function resolve(specifier, context, defaultResolve) {
   const isRelative = specifier.startsWith(".") || specifier.startsWith("/");
   if (isRelative && !extname(specifier)) {
-    const candidates = [`${specifier}.ts`, `${specifier}.tsx`];
+    const candidates = [`${specifier}.ts`, `${specifier}.tsx`, `${specifier}.js`];
     for (const candidate of candidates) {
       try {
         return await defaultResolve(candidate, context, defaultResolve);

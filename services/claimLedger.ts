@@ -33,6 +33,17 @@ export type Claim = {
   confirmedFromPdf?: boolean;
   /** A problem reading the cited page that applies even when the claim was confirmed ("PDF partly read: ..."). */
   pageNote?: string;
+  /**
+   * "fact": something that happened or is true (numbers, dates, decisions, statuses).
+   * "view": an opinion, criticism, assessment or position someone holds. Views are recorded as
+   * attributed ("X said Y", with the source), never disputed against each other, and get no
+   * neutral search.
+   */
+  kind?: "fact" | "view";
+  /** Who holds the view (person, organisation, group), as the source names them. */
+  speaker?: string;
+  /** How the cited page confirmed it: the value's words, or the quoted source sentence. */
+  confirmedBy?: "value" | "sentence";
 };
 
 /** A cited page as the claim check read it. */
@@ -44,7 +55,7 @@ export type PageResult = {
   pdf?: PdfReadResult;
 };
 
-export type RawClaim = Partial<Pick<Claim, "entity" | "attribute" | "value" | "sourceUrl" | "sentence" | "pageDate">>;
+export type RawClaim = Partial<Pick<Claim, "entity" | "attribute" | "value" | "sourceUrl" | "sentence" | "pageDate" | "speaker">> & { kind?: string };
 
 // Units and number words written different ways on different pages mean the same value.
 const UNIT_SYNONYMS: Array<[RegExp, string]> = [
@@ -174,6 +185,77 @@ export const findConfirmingLines = (lines: PdfLine[], claim: Pick<Claim, "entity
   return null;
 };
 
+// --- Quoted-sentence check (when the value's exact words are not on the page) ---
+
+const SENTENCE_STOP = new Set(("the and for with that this from was were are has have had its their which said says will would also been " +
+  "into about after over than not but they other more such these those there where when what who whom whose while being some any each " +
+  "only very most much many may might can could should our out per via upon onto off has").split(" "));
+
+/** A run of page text the quoted sentence can be matched against (HTML: 1-2 sentences; PDF: 1-3 lines). */
+export type PageWindow = { text: string; words: Set<string>; normalized: string; page?: number };
+
+const windowCache = new WeakMap<object, PageWindow[]>();
+
+const toWindow = (text: string, page?: number): PageWindow => {
+  const normalized = norm(text.replace(/(\d),(?=\d{3}\b)/g, "$1"));
+  return { text: text.trim(), normalized, words: new Set(normalized.split(/\s+/).map((w) => w.replace(/^[$.]+|[.%]+$/g, ""))), page };
+};
+
+/** Every window of a page, built once per page. */
+export const pageWindows = (page: Pick<PageResult, "text" | "pdf">): PageWindow[] => {
+  const cached = windowCache.get(page as object);
+  if (cached) return cached;
+  const windows: PageWindow[] = [];
+  if (page.pdf) {
+    const lines = page.pdf.lines;
+    for (const size of [1, 2, 3]) {
+      for (let i = 0; i + size <= lines.length; i += 1) {
+        windows.push(toWindow(lines.slice(i, i + size).map((l) => l.text).join(" "), lines[i].page));
+      }
+    }
+  } else {
+    const sentences = page.text.split(/(?<=[.!?])\s+|\s{2,}|\.\s/).filter((x) => x.trim());
+    for (let i = 0; i < sentences.length; i += 1) {
+      windows.push(toWindow(sentences[i]));
+      if (i + 1 < sentences.length) windows.push(toWindow(`${sentences[i]} ${sentences[i + 1]}`));
+    }
+  }
+  windowCache.set(page as object, windows);
+  return windows;
+};
+
+/** Content words of the quoted sentence (normalized, no stop words, 3+ letters or any number). */
+export const sentenceWords = (sentence: string) => Array.from(new Set(
+  norm(sentence.replace(/(\d),(?=\d{3}\b)/g, "$1")).split(/\s+/)
+    .map((w) => w.replace(/^[$.]+|[.%]+$/g, ""))
+    .filter((w) => (/\d/.test(w) || w.length > 2) && !SENTENCE_STOP.has(w))
+));
+
+/** Share of the quoted sentence's words a window must contain. */
+export const QUOTED_SENTENCE_MIN_SHARE = 0.6;
+/** Quoted sentences shorter than this (in content words) are too short to tell anything. */
+export const QUOTED_SENTENCE_MIN_WORDS = 4;
+
+/**
+ * A: the cited page carries the sentence the extractor quoted, in close to the same words: at least
+ * 60% of its content words in one window, and every number of the claim's value in that window
+ * (so a wrong figure is never confirmed by a similar sentence). Best-matching window wins.
+ */
+export const findQuotedSentence = (windows: PageWindow[], claim: Pick<Claim, "sentence" | "value">) => {
+  const words = sentenceWords(claim.sentence || "");
+  if (words.length < QUOTED_SENTENCE_MIN_WORDS) return null;
+  const numbers = valueTokens(claim.value).filter((t) => /^\d/.test(t));
+  let best: { window: PageWindow; found: number } | null = null;
+  for (const window of windows) {
+    let found = 0;
+    for (const w of words) if (window.words.has(w)) found += 1;
+    if (found / words.length < QUOTED_SENTENCE_MIN_SHARE) continue;
+    if (!numbers.every((n) => pageHasToken(window.normalized, n))) continue;
+    if (!best || found > best.found || (found === best.found && window.text.length < best.window.text.length)) best = { window, found };
+  }
+  return best ? { text: best.window.text, page: best.window.page, found: best.found, total: words.length } : null;
+};
+
 /** Records from an authoritative listing (Google Places) that settle business details directly. */
 export type ReferenceRecord = { name: string; url: string; label: string; fields: Record<string, string> };
 
@@ -188,6 +270,17 @@ const ATTRIBUTE_FIELDS: Array<[RegExp, string]> = [
 
 const digits = (v: string) => v.replace(/\D/g, "");
 
+/** Two entries are the same claim only if they are held by the same speaker (facts have none). */
+const sameSpeaker = (claim: Pick<Claim, "speaker">, raw: Pick<RawClaim, "speaker">) => norm(claim.speaker || "") === norm(String(raw.speaker || ""));
+
+/** The page names the speaker: any distinctive word of the name (e.g. "Stiell" for "Simon Stiell, UNFCCC"). */
+const speakerNamedOn = (page: Pick<PageResult, "text">, speaker: string) => {
+  const pageText = norm(page.text);
+  const words = norm(speaker).split(/\s+/).filter((w) => w.length > 2 && !SENTENCE_STOP.has(w) && !["some", "several", "many", "observers", "critics", "groups", "countries"].includes(w));
+  if (words.length === 0) return true; // "some observers", "critics": nobody specific to look for
+  return words.some((w) => new RegExp(`(^|[^a-z0-9])${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^a-z0-9]|$)`).test(pageText));
+};
+
 export class ClaimLedger {
   private references: ReferenceRecord[] = [];
   private claims = new Map<string, Claim>();
@@ -196,7 +289,7 @@ export class ClaimLedger {
   private pdfs = new Map<string, PdfReadResult>();
   private neutralSearches = new Map<string, Promise<unknown>>();
   private counter = 0;
-  readonly stats = { pagesFetched: 0, pagesFailed: 0, confirmed: 0, unconfirmed: 0, neutralSearches: 0, neutralSearchesReused: 0, settledByReference: 0, pdfsRead: 0, pdfsPartlyRead: 0, pdfsUnreadable: 0, pdfPagesRead: 0, confirmedFromPdf: 0 };
+  readonly stats = { pagesFetched: 0, pagesFailed: 0, confirmed: 0, unconfirmed: 0, neutralSearches: 0, neutralSearchesReused: 0, settledByReference: 0, pdfsRead: 0, pdfsPartlyRead: 0, pdfsUnreadable: 0, pdfPagesRead: 0, confirmedFromPdf: 0, confirmedBySentence: 0, attributedViews: 0, viewsShownOnPage: 0 };
 
   addReferenceRecords(records: ReferenceRecord[]) {
     this.references.push(...records);
@@ -232,7 +325,7 @@ export class ClaimLedger {
   /** The ledger entry for a raw claim (same entity, attribute, value and source). */
   find(raw: RawClaim): Claim | undefined {
     const key = claimKey(String(raw.entity || ""), String(raw.attribute || ""));
-    return (this.byKey.get(key) || []).map((id) => this.claims.get(id)!).find((c) => norm(c.value) === norm(String(raw.value || "")) && c.sourceUrl === String(raw.sourceUrl || "").trim());
+    return (this.byKey.get(key) || []).map((id) => this.claims.get(id)!).find((c) => norm(c.value) === norm(String(raw.value || "")) && c.sourceUrl === String(raw.sourceUrl || "").trim() && sameSpeaker(c, raw));
   }
 
   add(raw: RawClaim, agent?: string): Claim | null {
@@ -242,7 +335,7 @@ export class ClaimLedger {
     const sourceUrl = String(raw.sourceUrl || "").trim();
     if (!entity || !attribute || !value) return null;
     const key = claimKey(entity, attribute);
-    const same = (this.byKey.get(key) || []).map((id) => this.claims.get(id)!).find((c) => norm(c.value) === norm(value) && c.sourceUrl === sourceUrl);
+    const same = (this.byKey.get(key) || []).map((id) => this.claims.get(id)!).find((c) => norm(c.value) === norm(value) && c.sourceUrl === sourceUrl && sameSpeaker(c, raw));
     if (same) return same;
     this.counter += 1;
     const claim: Claim = {
@@ -254,8 +347,11 @@ export class ClaimLedger {
       sentence: String(raw.sentence || "").trim(),
       pageDate: raw.pageDate ? String(raw.pageDate) : undefined,
       status: "pending",
-      agent
+      agent,
+      kind: String(raw.kind || "").toLowerCase() === "view" ? "view" : "fact",
+      speaker: raw.speaker ? String(raw.speaker).trim() || undefined : undefined
     };
+    if (claim.kind === "view") this.stats.attributedViews += 1;
     this.claims.set(claim.id, claim);
     this.byKey.set(key, [...(this.byKey.get(key) || []), claim.id]);
     this.refreshConflicts(key);
@@ -264,7 +360,8 @@ export class ClaimLedger {
 
   /** Same entity + attribute, different value (no value contains the other's tokens) = disputed. */
   private refreshConflicts(key: string) {
-    const group = (this.byKey.get(key) || []).map((id) => this.claims.get(id)!);
+    // views are attributed to whoever holds them; two people disagreeing is not a disputed fact
+    const group = (this.byKey.get(key) || []).map((id) => this.claims.get(id)!).filter((c) => c.kind !== "view");
     for (const claim of group) {
       const mine = valueTokens(claim.value);
       const others = group.filter((other) => {
@@ -329,35 +426,68 @@ export class ClaimLedger {
     }
     // a page that was only partly read says so on every claim checked against it
     if (page.note) claim.pageNote = page.note;
-    if (page.pdf) {
-      const pdf = page.pdf;
+    const pdf = page.pdf;
+    const where = (pageNumber?: number) => (pdf && pageNumber ? ` (PDF page ${pageNumber} of ${pdf.pageCount})` : "");
+    // 1. the value's own words; 2. (A) the sentence the extractor quoted, in close to the same words
+    let match: { text: string; page?: number; by: "value" | "sentence"; detail?: string } | null = null;
+    if (pdf) {
       const hit = findConfirmingLines(pdf.lines, claim);
-      if (hit) {
-        claim.status = "confirmed";
-        claim.evidence = `${hit.text} (PDF page ${hit.page} of ${pdf.pageCount})`;
+      if (hit) match = { text: hit.text, page: hit.page, by: "value" };
+    } else {
+      const hit = findConfirmingSentence(page.text, claim);
+      if (hit) match = { text: hit, by: "value" };
+    }
+    if (!match) {
+      const quoted = findQuotedSentence(pageWindows(page), claim);
+      if (quoted) match = { text: quoted.text, page: quoted.page, by: "sentence", detail: `matches the quoted source sentence: ${quoted.found} of ${quoted.total} words` };
+    }
+    // (B) a view counts as shown on the page only if the page also names whoever holds it
+    const speakerMissing = claim.kind === "view" && claim.speaker && !speakerNamedOn(page, claim.speaker);
+    if (match && !speakerMissing) {
+      claim.status = "confirmed";
+      claim.confirmedBy = match.by;
+      claim.evidence = `${match.text}${where(match.page)}${match.detail ? ` (${match.detail})` : ""}`;
+      this.stats.confirmed += 1;
+      if (pdf) {
         claim.confirmedFromPdf = true;
-        this.stats.confirmed += 1;
         this.stats.confirmedFromPdf += 1;
-      } else {
-        claim.status = "unconfirmed";
-        claim.checkNote = pdf.status === "partial"
-          ? `the cited PDF does not state this value in the ${pdf.pagesRead} of ${pdf.pageCount} pages that could be read`
-          : `the cited PDF does not state this value (all ${pdf.pageCount} pages read)`;
-        this.stats.unconfirmed += 1;
       }
+      if (match.by === "sentence") this.stats.confirmedBySentence += 1;
+      if (claim.kind === "view") this.stats.viewsShownOnPage += 1;
       return claim;
     }
-    const sentence = findConfirmingSentence(page.text, claim);
-    if (sentence) {
-      claim.status = "confirmed";
-      claim.evidence = sentence;
-      this.stats.confirmed += 1;
+    claim.status = "unconfirmed";
+    if (match && speakerMissing) {
+      claim.checkNote = `the cited ${pdf ? "PDF" : "page"} has this view but does not name ${claim.speaker}`;
+    } else if (pdf) {
+      claim.checkNote = pdf.status === "partial"
+        ? `the cited PDF does not state this value in the ${pdf.pagesRead} of ${pdf.pageCount} pages that could be read`
+        : `the cited PDF does not state this value (all ${pdf.pageCount} pages read)`;
     } else {
-      claim.status = "unconfirmed";
       claim.checkNote = "the cited page does not state this value";
-      this.stats.unconfirmed += 1;
     }
+    this.stats.unconfirmed += 1;
     return claim;
+  }
+
+  /**
+   * Which checked claims get a neutral web search: facts that answer the question and that neither
+   * their page nor a reference listing confirmed. Background facts and views get none; their notes
+   * say so (views are reported as said by whoever holds them).
+   */
+  planNeutralChecks(claims: Claim[]): { toSearch: Claim[]; background: Claim[]; views: Claim[] } {
+    const unsettled = claims.filter((c) => c.status !== "confirmed" && !this.settledByReference(c));
+    const views = unsettled.filter((c) => c.kind === "view");
+    const facts = unsettled.filter((c) => c.kind !== "view");
+    const toSearch = facts.filter((c) => c.answersQuestion);
+    const background = facts.filter((c) => !c.answersQuestion);
+    background.forEach((c) => {
+      if (!/no verification search/.test(c.checkNote || "")) c.checkNote = `${c.checkNote || "not confirmed"}; background detail, no verification search`;
+    });
+    views.forEach((c) => {
+      if (!/no verification search/.test(c.checkNote || "")) c.checkNote = `${c.checkNote || "not confirmed"}; attributed view, reported as said by ${c.speaker || "the source"}, no verification search`;
+    });
+    return { toSearch, background, views };
   }
 
   /** True when a reference listing already settled this claim (no neutral web search needed). */
@@ -442,19 +572,24 @@ export class ClaimLedger {
     const all = this.all();
     if (all.length === 0) return "";
     const line = (c: Claim) => `- ${c.entity} | ${c.attribute} | ${c.value} | source ${c.sourceUrl || "none"}${c.pageDate ? ` (dated ${c.pageDate})` : ""}${c.evidence ? ` | page says: "${c.evidence}"` : ""}${c.checkNote ? ` | ${c.checkNote}` : ""}${c.pageNote ? ` | ${c.pageNote}` : ""}`;
+    const facts = all.filter((c) => c.kind !== "view");
+    const views = all.filter((c) => c.kind === "view");
     const disputed = this.disputed();
     const disputedIds = new Set(disputed.flat().map((c) => c.id));
-    const confirmed = all.filter((c) => c.status === "confirmed" && !disputedIds.has(c.id));
-    const unconfirmed = all.filter((c) => c.status !== "confirmed" && !disputedIds.has(c.id));
+    const confirmed = facts.filter((c) => c.status === "confirmed" && !disputedIds.has(c.id));
+    const unconfirmed = facts.filter((c) => c.status !== "confirmed" && !disputedIds.has(c.id));
+    const viewLine = (c: Claim) => `- ${c.speaker || "the source (no speaker named)"} on ${c.entity}: ${c.value} | source ${c.sourceUrl || "none"}${c.pageDate ? ` (dated ${c.pageDate})` : ""} | ${c.status === "confirmed" ? `shown on the cited page: "${c.evidence}"` : `not shown on the cited page (${c.checkNote || "not checked"})`}${c.pageNote ? ` | ${c.pageNote}` : ""}`;
     const parts = [
-      `CLAIM LEDGER (${all.length} claims; ${confirmed.length} confirmed on the cited page (${all.filter((c) => c.confirmedFromPdf && !disputedIds.has(c.id)).length} of them from PDF text), ${unconfirmed.length} not confirmed, ${disputed.length} disputed groups)`,
+      `CLAIM LEDGER (${all.length} claims: ${facts.length} facts, ${views.length} attributed views; facts: ${confirmed.length} confirmed on the cited page (${confirmed.filter((c) => c.confirmedFromPdf).length} from PDF text, ${confirmed.filter((c) => c.confirmedBy === "sentence").length} by the quoted source sentence), ${unconfirmed.length} not confirmed, ${disputed.length} disputed groups)`,
       ...this.pdfReports().filter((p) => p.status !== "read").map((p) => `PDF NOT FULLY READ: ${p.url}: ${p.note}`),
-      "CONFIRMED (the cited page states the value):",
+      "CONFIRMED (the cited page states the value, or carries the quoted source sentence):",
       ...(confirmed.length ? confirmed.map(line) : ["- none"]),
       "DISPUTED (sources state different values; show both sources under \"Disputed or Not Confirmed\"):",
       ...(disputed.length ? disputed.map((group) => `* ${group[0].entity} | ${group[0].attribute}\n${group.map((c) => `  ${line(c)} [${c.status}]`).join("\n")}`) : ["- none"]),
       "NOT CONFIRMED (the cited page did not state the value, or could not be read; report under \"Disputed or Not Confirmed\" unless another confirmed source states it):",
-      ...(unconfirmed.length ? unconfirmed.map(line) : ["- none"])
+      ...(unconfirmed.length ? unconfirmed.map(line) : ["- none"]),
+      "ATTRIBUTED VIEWS (opinions, criticisms, assessments and positions; write each as who said it, e.g. \"<speaker> said ...\", with its source; views are not fact-checked by search and are not disputes):",
+      ...(views.length ? views.map(viewLine) : ["- none"])
     ];
     return parts.join("\n");
   }

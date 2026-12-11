@@ -68,6 +68,10 @@ export type UsageSnapshot = {
   reasoningTokens: number;
   webSearchCalls: number;
   duplicateSearchesReused: number;
+  /** Calls OpenAI refused for a per-minute rate limit that were waited out and sent again. */
+  rateLimitRetries: number;
+  /** Total time spent waiting before those retries. */
+  rateLimitWaitMs: number;
   costUsd: number;
   tokenCostUsd: number;
   webSearchCostUsd: number;
@@ -101,6 +105,8 @@ let byModel = new Map<string, UsageModelTotals>();
 let failures: UsageFailure[] = [];
 let failedCalls = 0;
 let duplicateSearchesReused = 0;
+let rateLimitRetries = 0;
+let rateLimitWaitMs = 0;
 let placesTextSearchCalls = 0;
 let placesDetailsCalls = 0;
 const listeners = new Set<Listener>();
@@ -154,6 +160,8 @@ export const getUsageSnapshot = (): UsageSnapshot => {
     reasoningTokens: sum('reasoningTokens'),
     webSearchCalls: sum('webSearchCalls'),
     duplicateSearchesReused,
+    rateLimitRetries,
+    rateLimitWaitMs,
     costUsd: tokenCostUsd + webSearchCostUsd + placesCost(),
     tokenCostUsd,
     webSearchCostUsd,
@@ -195,6 +203,8 @@ export const resetUsageLedger = (nextRunId: string | null = null) => {
   failures = [];
   failedCalls = 0;
   duplicateSearchesReused = 0;
+  rateLimitRetries = 0;
+  rateLimitWaitMs = 0;
   placesTextSearchCalls = 0;
   placesDetailsCalls = 0;
   notify();
@@ -265,6 +275,13 @@ export const recordAiFailure = (provider: 'openai' | 'google', error: unknown) =
   if (kind === 'aborted') return;
   failedCalls += 1;
   failures.push({ at: Date.now(), provider, kind, message });
+  notify();
+};
+
+/** Count one rate-limit retry (the call was refused with 429 and is sent again after waitMs). */
+export const recordRateLimitRetry = (waitMs: number) => {
+  rateLimitRetries += 1;
+  rateLimitWaitMs += Math.max(0, waitMs);
   notify();
 };
 

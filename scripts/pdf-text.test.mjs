@@ -70,7 +70,7 @@ assert.deepEqual(
   assert.equal(ledger.stats.pdfsRead, 2, "two URLs (one with #x), each read in full");
   assert.equal(ledger.stats.pdfPagesRead, 6);
   const summary = ledger.summaryForReport();
-  assert.match(summary, /2 of them from PDF text/, "the $8.8bn claim sits in a disputed group (the #x source says $12bn)");
+  assert.match(summary, /2 from PDF text/, "the $8.8bn claim sits in a disputed group (the #x source says $12bn)");
   assert.match(summary, /DISPUTED[\s\S]*\$12 billion/);
   assert.ok(!/PDF NOT FULLY READ/.test(summary));
 }

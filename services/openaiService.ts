@@ -26,7 +26,7 @@ import {
 } from "./sourceNormalization";
 import { readLogModelsPreference, writeRawSynthesisDebug } from "./storagePolicy";
 import { fetchSocrataDiscoveryRag, fetchSocrataSodaRag } from "./socrataRagClient";
-import { recordAiFailure, recordDuplicateSearchReused, recordOpenAIResponse } from "./usageLedger";
+import { recordAiFailure, recordDuplicateSearchReused, recordOpenAIResponse, recordRateLimitRetry } from "./usageLedger";
 import { SearchDedupe } from "./searchDedupe";
 import { buildClassifierPrompt, extractQueryList, type ClassifierTaxonomyEntry } from "./queryUnderstanding";
 import { buildAnswerLayout, type AnswerContext } from "./answerLayout";
@@ -35,6 +35,7 @@ import { ClaimLedger, type Claim, type RawClaim } from "./claimLedger";
 const OPENAI_API_URL = "https://api.openai.com/v1/responses";
 import { resolveProxyBaseUrl } from "./proxyBaseUrl";
 import { apiFetch, directFetch } from "./apiClient";
+import { sendWithRateLimitRetry } from "./rateLimitRetry";
 
 const PROXY_BASE_URL = resolveProxyBaseUrl();
 const USE_PROXY = PROXY_BASE_URL.length > 0;
@@ -43,6 +44,14 @@ let openAIKey: string | null = null;
 
 type RequestOptions = {
   signal?: AbortSignal;
+  /** Run-log line for each rate-limit retry of this call (falls back to the run-wide logger). */
+  onRetry?: (message: string) => void;
+};
+
+// Run-wide logger for rate-limit retries of calls that have no agent log of their own.
+let rateLimitLogger: ((message: string) => void) | null = null;
+export const setRateLimitLogger = (fn: ((message: string) => void) | null) => {
+  rateLimitLogger = fn;
 };
 
 export const initializeOpenAI = (apiKey?: string) => {
@@ -70,38 +79,44 @@ const resolveRoleModel = (role: ModelRole, overrides?: ModelOverrides) => {
   return model;
 };
 
+// A call refused for a per-minute rate limit (429) is waited out and sent again (retry-after is
+// honoured when given); each retry is logged. Quota / per-day 429s fail as before, with the reason.
 const requestOpenAIRaw = async (body: Record<string, unknown>, options?: RequestOptions) => {
-  if (USE_PROXY) {
-    const res = await apiFetch("/api/openai/responses", {
+  const send = () => {
+    if (USE_PROXY) {
+      return apiFetch("/api/openai/responses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify(body),
+        signal: options?.signal
+      });
+    }
+    ensureOpenAIReady();
+    return directFetch(OPENAI_API_URL, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      credentials: "include",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${openAIKey}`,
+      },
       body: JSON.stringify(body),
       signal: options?.signal
     });
-    if (!res.ok) {
-      const text = await res.text();
-      throw new Error(`OpenAI proxy error ${res.status}: ${text}`);
+  };
+  const { res, bodyText, decision } = await sendWithRateLimitRetry(send, {
+    signal: options?.signal,
+    onRetry: ({ attempt, waitMs, decision: why }) => {
+      recordRateLimitRetry(waitMs);
+      const line = `RATE LIMIT: OpenAI refused a ${String(body.model || "model")} call (429, ${why.reason}). Waiting ${(waitMs / 1000).toFixed(1)}s (${why.waitSource === "backoff" ? "no retry-after given; backoff" : why.waitSource}), then retry ${attempt}.`;
+      console.warn(`[OpenAI] ${line}`);
+      (options?.onRetry || rateLimitLogger)?.(line);
     }
-    return res.json();
-  }
-
-  ensureOpenAIReady();
-  const res = await directFetch(OPENAI_API_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Authorization": `Bearer ${openAIKey}`,
-    },
-    body: JSON.stringify(body),
-    signal: options?.signal
   });
-
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`OpenAI API error ${res.status}: ${text}`);
+    const text = bodyText ?? await res.text();
+    const note = decision && !decision.retryable ? ` [not retried: ${decision.reason}]` : "";
+    throw new Error(`${USE_PROXY ? "OpenAI proxy error" : "OpenAI API error"} ${res.status}: ${text}${note}`);
   }
-
   return res.json();
 };
 
@@ -501,13 +516,14 @@ const singleSearchUncached = async (
   ensureOpenAIReady();
   try {
     const input = `Context: ${context}\n\nTask: Search for "${query}".\nExtract hard data, dates, and specific names.`;
+    const searchOptions: RequestOptions = { ...options, onRetry: options?.onRetry || logCallback };
     const requestSearch = (toolType: string) => {
       return requestOpenAI({
         model,
         input,
         tools: [{ type: toolType }],
         tool_choice: "auto",
-      }, options);
+      }, searchOptions);
     };
 
     let response: any;
@@ -647,14 +663,20 @@ export const performDeepResearch = async (
     - answersQuestion: true if the claim is part of the answer to the research question itself
       (for example the launch date asked for, a shop's phone number or hours when those were asked);
       false for background and side details
-    Return JSON only, with this shape: { "claims": [ { "entity": string, "attribute": string, "value": string, "sourceUrl": string, "sentence": string, "pageDate": string, "answersQuestion": boolean } ] }
+    - kind: "fact" for something that happened or is true (a number, date, name, decision adopted,
+      vote, status, price, contact detail); "view" for an opinion, criticism, assessment, prediction,
+      praise or position that someone holds (for example "climate groups called the deal weak",
+      "Saudi Arabia opposed the fossil-fuel wording", "analysts expect delays")
+    - speaker: for a view, who holds it (the person, organisation or group the source names, e.g.
+      "Simon Stiell, UNFCCC", "Climate Action Network"); "" for a fact or when the source names nobody
+    Return JSON only, with this shape: { "claims": [ { "entity": string, "attribute": string, "value": string, "sourceUrl": string, "sentence": string, "pageDate": string, "answersQuestion": boolean, "kind": "fact" | "view", "speaker": string } ] }
   `;
 
   const errors: string[] = [];
   const ledger = options?.claimLedger || new ClaimLedger();
   let claims: Claim[] = [];
   try {
-    const extracted = await jsonRequest(l2Model, claimPrompt, { signal: options?.signal });
+    const extracted = await jsonRequest(l2Model, claimPrompt, { signal: options?.signal, onRetry: logCallback });
     const rawClaims: RawClaim[] = Array.isArray(extracted?.claims) ? extracted.claims : [];
     claims = rawClaims.map((raw) => ledger.add(raw, agentName)).filter((c): c is Claim => Boolean(c));
     rawClaims.forEach((raw: any, index) => {
@@ -674,19 +696,18 @@ export const performDeepResearch = async (
   // only for claims the page could not confirm.
   await Promise.all(claims.map((claim) => ledger.verify(claim)));
   const confirmedCount = claims.filter((c) => c.status === 'confirmed').length;
-  const unsettled = claims.filter((c) => c.status !== 'confirmed' && !ledger.settledByReference(c));
-  // Neutral searches are for claims that answer the question; side details the cited page did not
+  // Neutral searches are for facts that answer the question; side details the cited page did not
   // confirm stay in the ledger as "not confirmed" (and are reported that way), without a search.
-  const toSearch = unsettled.filter((c) => c.answersQuestion);
-  unsettled.filter((c) => !c.answersQuestion).forEach((c) => {
-    c.checkNote = `${c.checkNote || 'not confirmed'}; background detail, no verification search`;
-  });
+  // Views (opinions, criticisms) are reported as attributed to whoever holds them, never searched.
+  const { toSearch, background: unsettledBackground, views: unsettledViews } = ledger.planNeutralChecks(claims);
   const unreadable = claims.filter((c) => /could not be read|no cited URL/.test(c.checkNote || '')).length;
   const notStated = claims.filter((c) => /does not state/.test(c.checkNote || '')).length;
   const byListing = claims.filter((c) => ledger.settledByReference(c)).length;
   const fromPdf = claims.filter((c) => c.confirmedFromPdf).length;
+  const bySentence = claims.filter((c) => c.confirmedBy === 'sentence').length;
+  const viewCount = claims.filter((c) => c.kind === 'view').length;
   Array.from(new Set(claims.map((c) => c.pageNote).filter((n): n is string => Boolean(n)))).forEach((note) => logCallback(`CLAIM CHECK WARNING: ${note}`));
-  logCallback(`Claim check: ${confirmedCount} of ${claims.length} claims confirmed (${byListing} settled by a Google Maps listing, ${fromPdf} from PDF text); ${notStated} not stated on the cited page; ${unreadable} cited page unreadable or missing; ${toSearch.length} answer the question and go to neutral searches grouped by entity; ${unsettled.length - toSearch.length} background details left as not confirmed.`);
+  logCallback(`Claim check: ${confirmedCount} of ${claims.length} claims confirmed (${byListing} settled by a Google Maps listing, ${fromPdf} from PDF text, ${bySentence} by the quoted source sentence); ${viewCount} attributed views (${unsettledViews.length} not shown on the cited page; no searches for views); ${notStated} not stated on the cited page; ${unreadable} cited page unreadable or missing; ${toSearch.length} facts answer the question and go to neutral searches grouped by entity; ${unsettledBackground.length} background details left as not confirmed.`);
   // One neutral search per entity, naming every attribute still unconfirmed for it (never the values).
   // Attributes another agent already searched for the same entity reuse that search.
   const neutral: Array<{ claim: Claim; query: string; reused: boolean; result: SearchResult }> = [];
@@ -710,7 +731,7 @@ export const performDeepResearch = async (
   const allSources = [...level1.sources, ...neutral.flatMap(n => n.result.sources)];
   const uniqueSources = Array.from(new Map(allSources.map((item: any) => [item.uri, item])).values());
 
-  const claimLines = claims.map((c) => `- [${c.status.toUpperCase()}] ${c.entity} | ${c.attribute} | ${c.value} | ${c.sourceUrl || 'no URL'}${c.evidence ? ` | page says: "${c.evidence}"` : ''}${c.checkNote ? ` | ${c.checkNote}` : ''}${c.pageNote ? ` | ${c.pageNote}` : ''}`);
+  const claimLines = claims.map((c) => `- [${c.status.toUpperCase()}]${c.kind === 'view' ? ` [VIEW of ${c.speaker || 'the source'}]` : ''} ${c.entity} | ${c.attribute} | ${c.value} | ${c.sourceUrl || 'no URL'}${c.evidence ? ` | page says: "${c.evidence}"` : ''}${c.checkNote ? ` | ${c.checkNote}` : ''}${c.pageNote ? ` | ${c.pageNote}` : ''}`);
   const combinedText = `
     LEVEL 1 FINDINGS (Broad):
     ${level1.text}

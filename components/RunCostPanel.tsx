@@ -42,6 +42,7 @@ export const RunCostPanel: React.FC<Props> = ({ snapshot, compact }) => {
         <div>Tokens out: {formatTokens(usage.outputTokens)}</div>
         <div>Tokens {formatUsd(usage.tokenCostUsd)}</div>
         <div>Repeats reused: {usage.duplicateSearchesReused}</div>
+        <div className={usage.rateLimitRetries > 0 ? "text-yellow-400" : ""}>Rate-limit retries: {usage.rateLimitRetries || 0}{(usage.rateLimitRetries || 0) > 0 ? ` (waited ${Math.round((usage.rateLimitWaitMs || 0) / 1000)}s)` : ""}</div>
         {(usage.placesTextSearchCalls || 0) + (usage.placesDetailsCalls || 0) > 0 && (
           <>
             <div data-testid="run-cost-places">Google Places: {usage.placesTextSearchCalls || 0} search{(usage.placesDetailsCalls || 0) > 0 ? ` + ${usage.placesDetailsCalls} details` : ""}</div>

@@ -60,7 +60,7 @@ import {
 import { redactSensitiveTextWithPatterns } from '../services/redaction';
 import { getUsageSnapshot, resetUsageLedger, summarizeFailures } from '../services/usageLedger';
 import { heuristicSubject, parseQueryUnderstanding, type QueryUnderstanding } from '../services/queryUnderstanding';
-import { resetOpenAISearchDedupe } from '../services/openaiService';
+import { resetOpenAISearchDedupe, setRateLimitLogger } from '../services/openaiService';
 import { resetGeminiSearchDedupe } from '../services/geminiService';
 import {
   EVIDENCE_RECOVERY_CACHE_TTL_MS,
@@ -2325,6 +2325,9 @@ export const useOverseer = () => {
       queueExplainability(`${phase}: ${decision} -> ${action}${outcome ? ` (${outcome})` : ""}`);
       updateSnapshot({ phase, stopReason: type === "warning" ? outcome || action : undefined });
     };
+    // Rate-limit retries of calls without an agent log of their own (planner, red team, synthesis)
+    // show in the overseer log.
+    setRateLimitLogger((line) => addLog(overseerId, overseer.name, line, 'warning'));
 
     type DeepResearchResult = {
       text: string;
@@ -4199,7 +4202,7 @@ export const useOverseer = () => {
       logOperator(
         'PHASE 4: CLAIM LEDGER',
         'claims checked against their cited pages',
-        `${claimLedger.all().length} claims: ${claimLedger.stats.confirmed} confirmed on the page, ${claimLedger.stats.unconfirmed} not confirmed, ${claimLedger.disputed().length} disputed groups`,
+        `${claimLedger.all().length} claims: ${claimLedger.stats.confirmed} confirmed on the page (${claimLedger.stats.confirmedBySentence} by the quoted source sentence), ${claimLedger.stats.unconfirmed} not confirmed, ${claimLedger.disputed().length} disputed groups; ${claimLedger.stats.attributedViews} attributed views (${claimLedger.stats.viewsShownOnPage} shown on the cited page; views get no search)`,
         `pages read ${claimLedger.stats.pagesFetched}, unreadable ${claimLedger.stats.pagesFailed}; PDFs: ${claimLedger.stats.pdfsRead} read in full, ${claimLedger.stats.pdfsPartlyRead} partly read, ${claimLedger.stats.pdfsUnreadable} unreadable, ${claimLedger.stats.pdfPagesRead} PDF pages read, ${claimLedger.stats.confirmedFromPdf} claims confirmed from PDF text; neutral searches ${claimLedger.stats.neutralSearches} (shared ${claimLedger.stats.neutralSearchesReused} times)`,
         claimLedger.disputed().length > 0 ? 'warning' : 'info'
       );

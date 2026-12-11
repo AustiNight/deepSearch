@@ -76,7 +76,7 @@ const getCorsHeaders = (origin: string | null, env: Env) => {
       ACCESS_JWT_HEADER,
       ACCESS_EMAIL_HEADER,
     ].join(", "),
-    "Access-Control-Expose-Headers": "ETag, X-Upstream-Content-Length",
+    "Access-Control-Expose-Headers": "ETag, X-Upstream-Content-Length, Retry-After, Retry-After-Ms, X-RateLimit-Reset-Tokens, X-RateLimit-Reset-Requests",
     "Vary": "Origin",
   };
 };
@@ -960,10 +960,18 @@ export default {
         body: JSON.stringify(body),
       }, "openai");
       const text = await upstream.text();
+      // Rate-limit headers go back to the browser so a refused call (429) can wait the time OpenAI
+      // asks for before retrying.
+      const rateHeaders: Record<string, string> = {};
+      for (const name of ["retry-after", "retry-after-ms", "x-ratelimit-reset-tokens", "x-ratelimit-reset-requests", "x-ratelimit-remaining-tokens", "x-ratelimit-remaining-requests"]) {
+        const value = upstream.headers.get(name);
+        if (value) rateHeaders[name] = value;
+      }
       return new Response(text, {
         status: upstream.status,
         headers: {
           "Content-Type": "application/json",
+          ...rateHeaders,
           ...corsHeaders,
         },
       });
