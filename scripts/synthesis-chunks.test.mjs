@@ -85,7 +85,8 @@ const quiet = async (fn) => { const w = console.warn, e = console.error; console
   assert.equal(markersOf(report).size, 5);
   assert.equal(info.chunked, false);
   assert.equal(info.maxInputTokens, 922_000);
-  assert.deepEqual(log, []);
+  assert.equal(log.length, 1);
+  assert.match(log[0], /^SYNTHESIS: writer input is [\d,]+ characters of evidence \(about [\d,]+ tokens by estimate\), sent to gpt-6\.2-sol in one request\.$/);
 }
 
 // 2. planned: the evidence is over the model's known input limit -> split BEFORE any request is refused
@@ -131,7 +132,8 @@ const quiet = async (fn) => { const w = console.warn, e = console.error; console
   assert.equal(info.chunked, true);
   assert.ok(info.contextRefusals >= 1);
   assert.equal(info.lostParts.length, 0);
-  assert.match(log[0], /^warning: SYNTHESIS: the provider refused the writer's input \([\d,]+ characters, about [\d,]+ tokens by estimate\) as too long for gpt-6\.2-sol\. Nothing is cut:/);
+  assert.match(log[0], /^info: SYNTHESIS: writer input is /);
+  assert.match(log[1], /^warning: SYNTHESIS: the provider refused the writer's input \([\d,]+ characters, about [\d,]+ tokens by estimate\) as too long for gpt-6\.2-sol\. Nothing is cut:/);
   assert.ok(log.some((m) => /the provider refused part \d+ of \d+ .* splitting it into 2 and sending each again\. No evidence is dropped\./.test(m)), "a refused part is split, not dropped");
   const sent = provider.calls.filter((c) => !c.json && c.text.length <= 30_000).map((c) => c.text).join("\n");
   for (const f of all) assert.ok(sent.includes(`FACT-${all.indexOf(f) + 1} `), `${f.source} was read`);

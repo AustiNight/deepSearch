@@ -183,6 +183,7 @@ export const writeFromAllEvidence = async <T>(opts: {
   for (;;) {
     const total = totalOf(blocks);
     if (total <= budget) {
+      log(`SYNTHESIS: writer input is ${total.toLocaleString()} characters of evidence (about ${Math.ceil(total / CHARS_PER_TOKEN_ESTIMATE).toLocaleString()} tokens by estimate), sent to ${opts.model} in one request${info.chunked ? ` after condensing in ${info.parts} parts` : ""}.`, "info");
       try {
         const result = await opts.writeFinal(blocks.map((b) => b.text).join(SEPARATOR), info.chunked ? { parts: info.parts, passes: info.passes } : null);
         return { result, info };
