@@ -44,6 +44,11 @@ export type Claim = {
   speaker?: string;
   /** How the cited page confirmed it: the value's words, or the quoted source sentence. */
   confirmedBy?: "value" | "sentence";
+  /**
+   * (E) The cited page did not confirm it, but another page fetched this run did (no new search):
+   * that page's URL. The evidence is from that page.
+   */
+  confirmedOn?: string;
 };
 
 /** A cited page as the claim check read it. */
@@ -141,8 +146,10 @@ export const findConfirmingSentence = (pageText: string, claim: Pick<Claim, "ent
 const contextTokens = (claim: Pick<Claim, "entity" | "attribute">) => valueTokens(`${claim.attribute} ${claim.entity}`).filter((t) => !/^\d/.test(t));
 
 /** A span states the value: every value token (units may come from the table caption) and one context word. */
-const spanStates = (span: string, tokens: string[], context: string[], captionUnits: Set<string> = new Set()) => {
-  const normalized = norm(span.replace(/(\d),(?=\d{3}\b)/g, "$1"));
+const spanStates = (span: string, tokens: string[], context: string[], captionUnits: Set<string> = new Set()) =>
+  normalizedStates(norm(span.replace(/(\d),(?=\d{3}\b)/g, "$1")), tokens, context, captionUnits);
+
+const normalizedStates = (normalized: string, tokens: string[], context: string[], captionUnits: Set<string> = new Set()) => {
   // caption units can stand in for a unit word, never for the whole value
   if (captionUnits.size > 0 && !tokens.some((t) => !captionUnits.has(t) && pageHasToken(normalized, t))) return false;
   if (!tokens.every((t) => pageHasToken(normalized, t) || captionUnits.has(t))) return false;
@@ -192,13 +199,13 @@ const SENTENCE_STOP = new Set(("the and for with that this from was were are has
   "only very most much many may might can could should our out per via upon onto off has").split(" "));
 
 /** A run of page text the quoted sentence can be matched against (HTML: 1-2 sentences; PDF: 1-3 lines). */
-export type PageWindow = { text: string; words: Set<string>; normalized: string; page?: number };
+export type PageWindow = { text: string; words: Set<string>; normalized: string; page?: number; lines?: number };
 
 const windowCache = new WeakMap<object, PageWindow[]>();
 
-const toWindow = (text: string, page?: number): PageWindow => {
+const toWindow = (text: string, page?: number, lines?: number): PageWindow => {
   const normalized = norm(text.replace(/(\d),(?=\d{3}\b)/g, "$1"));
-  return { text: text.trim(), normalized, words: new Set(normalized.split(/\s+/).map((w) => w.replace(/^[$.]+|[.%]+$/g, ""))), page };
+  return { text: text.trim(), normalized, words: new Set(normalized.split(/\s+/).map((w) => w.replace(/^[$.]+|[.%]+$/g, ""))), page, lines };
 };
 
 /** Every window of a page, built once per page. */
@@ -210,7 +217,7 @@ export const pageWindows = (page: Pick<PageResult, "text" | "pdf">): PageWindow[
     const lines = page.pdf.lines;
     for (const size of [1, 2, 3]) {
       for (let i = 0; i + size <= lines.length; i += 1) {
-        windows.push(toWindow(lines.slice(i, i + size).map((l) => l.text).join(" "), lines[i].page));
+        windows.push(toWindow(lines.slice(i, i + size).map((l) => l.text).join(" "), lines[i].page, size));
       }
     }
   } else {
@@ -281,6 +288,208 @@ const speakerNamedOn = (page: Pick<PageResult, "text">, speaker: string) => {
   return words.some((w) => new RegExp(`(^|[^a-z0-9])${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^a-z0-9]|$)`).test(pageText));
 };
 
+type PageMatch = { text: string; page?: number; by: "value" | "sentence"; detail?: string };
+
+/** 1. the value's own words; 2. (A) the sentence the extractor quoted, in close to the same words. */
+const matchOnPage = (page: PageResult, claim: Claim): PageMatch | null => {
+  if (page.pdf) {
+    const hit = findConfirmingLines(page.pdf.lines, claim);
+    if (hit) return { text: hit.text, page: hit.page, by: "value" };
+  } else {
+    const hit = findConfirmingSentence(page.text, claim);
+    if (hit) return { text: hit, by: "value" };
+  }
+  const quoted = findQuotedSentence(pageWindows(page), claim);
+  if (quoted) return { text: quoted.text, page: quoted.page, by: "sentence", detail: `matches the quoted source sentence: ${quoted.found} of ${quoted.total} words` };
+  return null;
+};
+
+/**
+ * The same two checks run over the page's cached, already-normalized windows (E checks every claim
+ * against every page of the run, so the page work is done once). A window is fully checked only if
+ * it contains every value token as plain text.
+ */
+const captionCache = new WeakMap<object, Map<number, Set<string>>>();
+const matchOnWindows = (page: PageResult, claim: Claim): PageMatch | null => {
+  const windows = pageWindows(page);
+  const tokens = valueTokens(claim.value);
+  if (tokens.length > 0) {
+    const context = contextTokens(claim);
+    const none = new Set<string>();
+    const unitsFor = (pageNumber: number) => {
+      if (!captionCache.has(page)) captionCache.set(page, new Map());
+      const byPage = captionCache.get(page)!;
+      if (!byPage.has(pageNumber)) byPage.set(pageNumber, captionUnitsOf(page.pdf!.lines.filter((l) => l.page === pageNumber).map((l) => l.text).join("\n")));
+      return byPage.get(pageNumber)!;
+    };
+    for (const window of windows) {
+      const units = page.pdf && window.lines === 1 && window.page ? unitsFor(window.page) : none;
+      if (!tokens.every((t) => units.has(t) || window.normalized.includes(MONTHS.includes(t) ? t.slice(0, 3) : t))) continue;
+      if (normalizedStates(window.normalized, tokens, context, units)) return { text: window.text, page: window.page, by: "value" };
+    }
+  }
+  const quoted = findQuotedSentenceIndexed(page, claim);
+  if (quoted) return { text: quoted.text, page: quoted.page, by: "sentence", detail: `matches the quoted source sentence: ${quoted.found} of ${quoted.total} words` };
+  return null;
+};
+
+/** word -> the windows that contain it, built once per page. */
+const postingsCache = new WeakMap<object, Map<string, number[]>>();
+const windowPostings = (page: PageResult) => {
+  const cached = postingsCache.get(page);
+  if (cached) return cached;
+  const postings = new Map<string, number[]>();
+  pageWindows(page).forEach((window, i) => {
+    for (const word of window.words) {
+      const list = postings.get(word);
+      if (list) list.push(i);
+      else postings.set(word, [i]);
+    }
+  });
+  postingsCache.set(page, postings);
+  return postings;
+};
+
+/** findQuotedSentence, counting words only in the windows that hold them (same result). */
+const findQuotedSentenceIndexed = (page: PageResult, claim: Pick<Claim, "sentence" | "value">) => {
+  const words = sentenceWords(claim.sentence || "");
+  if (words.length < QUOTED_SENTENCE_MIN_WORDS) return null;
+  const windows = pageWindows(page);
+  const postings = windowPostings(page);
+  const counts = new Map<number, number>();
+  for (const w of words) for (const i of postings.get(w) || []) counts.set(i, (counts.get(i) || 0) + 1);
+  const numbers = valueTokens(claim.value).filter((t) => /^\d/.test(t));
+  let best: { window: PageWindow; found: number; index: number } | null = null;
+  for (const [i, found] of counts) {
+    if (found / words.length < QUOTED_SENTENCE_MIN_SHARE) continue;
+    const window = windows[i];
+    if (!numbers.every((n) => pageHasToken(window.normalized, n))) continue;
+    if (!best || found > best.found || (found === best.found && (window.text.length < best.window.text.length || (window.text.length === best.window.text.length && i < best.index)))) best = { window, found, index: i };
+  }
+  return best ? { text: best.window.text, page: best.window.page, found: best.found, total: words.length } : null;
+};
+
+const matchEvidence = (page: PageResult, match: PageMatch) =>
+  `${match.text}${page.pdf && match.page ? ` (PDF page ${match.page} of ${page.pdf.pageCount})` : ""}${match.detail ? ` (${match.detail})` : ""}`;
+
+/** Whole-page text, words and numbers, built once per page: a quick test before matching windows (E). */
+type PageIndex = { normalized: string; words: Set<string>; numbers: Set<string> };
+const pageIndexCache = new WeakMap<object, PageIndex>();
+const pageIndex = (page: PageResult): PageIndex => {
+  const cached = pageIndexCache.get(page);
+  if (cached) return cached;
+  const text = page.pdf ? page.pdf.lines.map((l) => l.text).join(" ") : page.text;
+  const normalized = norm(text.replace(/(\d),(?=\d{3}\b)/g, "$1"));
+  // every run of digits and dots, and every run of its dot-separated parts: exactly the numbers
+  // pageHasToken would find standing alone ("6.4" holds "6", "4" and "6.4")
+  const numbers = new Set<string>();
+  for (const run of normalized.match(/\d+(?:\.\d+)*/g) || []) {
+    const parts = run.split(".");
+    for (let i = 0; i < parts.length; i += 1) {
+      for (let j = i; j < parts.length; j += 1) numbers.add(parts.slice(i, j + 1).join("."));
+    }
+  }
+  const index = { normalized, numbers, words: new Set(normalized.split(/\s+/).map((w) => w.replace(/^[$.]+|[.%]+$/g, ""))) };
+  pageIndexCache.set(page, index);
+  return index;
+};
+
+const CAPTION_UNITS = new Set(["thousand", "million", "billion", "trillion"]);
+
+/** What a page must hold to possibly confirm a claim, worked out once per claim. */
+type ClaimNeeds = { numbers: string[]; words: string[]; sentence: string[] };
+const claimNeeds = (claim: Claim): ClaimNeeds => {
+  const tokens = valueTokens(claim.value);
+  return {
+    numbers: tokens.filter((t) => /^\d/.test(t)),
+    words: tokens.filter((t) => !/^\d/.test(t)),
+    sentence: sentenceWords(claim.sentence || "")
+  };
+};
+
+/** Could this page possibly confirm the claim? (Never says no to a page a full match would accept.) */
+const pageMightConfirm = (page: PageResult, needs: ClaimNeeds) => {
+  const index = pageIndex(page);
+  if (!needs.numbers.every((n) => index.numbers.has(n))) return false;
+  const hasWord = (t: string) => {
+    // a PDF table can take its unit from the caption ("dollars in millions")
+    if (page.pdf && CAPTION_UNITS.has(t)) return true;
+    const month = MONTHS.indexOf(t);
+    return index.normalized.includes(month >= 0 ? t.slice(0, 3) : t);
+  };
+  if ((needs.numbers.length + needs.words.length) > 0 && needs.words.every(hasWord)) return true;
+  if (needs.sentence.length < QUOTED_SENTENCE_MIN_WORDS) return false;
+  return needs.sentence.filter((w) => index.words.has(w)).length / needs.sentence.length >= QUOTED_SENTENCE_MIN_SHARE;
+};
+
+// --- (F) Neutral checks grouped by subject words ---
+
+const SUBJECT_STOP = new Set(["the", "a", "an", "of", "and", "for", "in", "on", "at", "to", "by", "with", "its", "s"]);
+const subjectWord = (word: string) => (word.length > 3 && word.endsWith("s") && !word.endsWith("ss") ? word.slice(0, -1) : word);
+
+/** The words that name a subject: "The COP31 summits" -> ["cop31", "summit"] (sorted, no stop words). */
+export const subjectTokens = (entity: string): string[] => Array.from(new Set(
+  norm(entity).split(/[^a-z0-9]+/).filter((w) => w && !SUBJECT_STOP.has(w)).map(subjectWord)
+)).sort();
+
+/** One neutral search: a subject and every claim whose subject contains its words. */
+export type SubjectGroup = {
+  key: string;
+  /** the subject the search names (the shortest entity whose words all the others contain) */
+  subject: string;
+  claims: Claim[];
+  /** every distinct entity in the group, as the claims name it */
+  entities: string[];
+};
+
+type SubjectRoot = { key: string; tokens: string[]; subject: string };
+
+/**
+ * Group claims for neutral search by subject words: an entity joins the group of the most specific
+ * other subject whose words it contains ("COP31 location" and "COP31 summit" join "COP31"), and so
+ * on up to a subject that contains no other. Entities that share only some words stay apart (no
+ * chaining through a third entity). Subjects of earlier searches this run can be roots too.
+ */
+export const groupBySubject = (claims: Claim[], earlierRoots: SubjectRoot[] = []): SubjectGroup[] => {
+  const nodes = new Map<string, SubjectRoot & { claims: Claim[] }>();
+  for (const claim of claims) {
+    const tokens = subjectTokens(claim.entity);
+    const key = tokens.length ? tokens.join(" ") : `=${norm(claim.entity)}`;
+    if (!nodes.has(key)) nodes.set(key, { key, tokens, subject: claim.entity, claims: [] });
+    const node = nodes.get(key)!;
+    node.claims.push(claim);
+    if (claim.entity.length < node.subject.length) node.subject = claim.entity;
+  }
+  const candidates: SubjectRoot[] = [...nodes.values(), ...earlierRoots.filter((r) => !nodes.has(r.key))];
+  const parentOf = (node: SubjectRoot) => candidates
+    .filter((o) => o.key !== node.key && o.tokens.length > 0 && o.tokens.length < node.tokens.length && o.tokens.every((t) => node.tokens.includes(t)))
+    .sort((a, b) => b.tokens.length - a.tokens.length || a.subject.length - b.subject.length || a.key.localeCompare(b.key))[0];
+  const rootOf = (node: SubjectRoot): SubjectRoot => {
+    let current = node;
+    for (let parent = parentOf(current); parent; parent = parentOf(current)) current = parent;
+    return current;
+  };
+  const groups = new Map<string, SubjectGroup>();
+  for (const node of nodes.values()) {
+    const root = rootOf(node);
+    if (!groups.has(root.key)) groups.set(root.key, { key: root.key, subject: root.subject, claims: [], entities: [] });
+    const group = groups.get(root.key)!;
+    group.claims.push(...node.claims);
+    for (const c of node.claims) if (!group.entities.includes(c.entity)) group.entities.push(c.entity);
+  }
+  return Array.from(groups.values());
+};
+
+/** What a claim asks of its group's search: the entity words beyond the subject, then the attribute. */
+export const subjectLabel = (group: Pick<SubjectGroup, "key">, claim: Claim) => {
+  const rootWords = new Set(group.key.split(" "));
+  const extra = claim.entity.split(/\s+/).filter((word) => {
+    const token = subjectWord(norm(word).replace(/[^a-z0-9]+/g, ""));
+    return token && !SUBJECT_STOP.has(token) && !rootWords.has(token);
+  });
+  return `${extra.join(" ")} ${claim.attribute}`.replace(/\s+/g, " ").trim();
+};
+
 export class ClaimLedger {
   private references: ReferenceRecord[] = [];
   private claims = new Map<string, Claim>();
@@ -289,7 +498,7 @@ export class ClaimLedger {
   private pdfs = new Map<string, PdfReadResult>();
   private neutralSearches = new Map<string, Promise<unknown>>();
   private counter = 0;
-  readonly stats = { pagesFetched: 0, pagesFailed: 0, confirmed: 0, unconfirmed: 0, neutralSearches: 0, neutralSearchesReused: 0, settledByReference: 0, pdfsRead: 0, pdfsPartlyRead: 0, pdfsUnreadable: 0, pdfPagesRead: 0, confirmedFromPdf: 0, confirmedBySentence: 0, attributedViews: 0, viewsShownOnPage: 0 };
+  readonly stats = { pagesFetched: 0, pagesFailed: 0, confirmed: 0, unconfirmed: 0, neutralSearches: 0, neutralSearchesReused: 0, settledByReference: 0, pdfsRead: 0, pdfsPartlyRead: 0, pdfsUnreadable: 0, pdfPagesRead: 0, confirmedFromPdf: 0, confirmedBySentence: 0, attributedViews: 0, viewsShownOnPage: 0, confirmedOnRunPage: 0, neutralSubjectsMerged: 0 };
 
   addReferenceRecords(records: ReferenceRecord[]) {
     this.references.push(...records);
@@ -393,9 +602,19 @@ export class ClaimLedger {
     return this.pages.get(url)!;
   }
 
-  /** Read the cited page and look for the claim's value. */
-  async verify(claim: Claim): Promise<Claim> {
-    if (claim.status !== "pending") return claim;
+  private verifying = new Map<string, Promise<Claim>>();
+
+  /**
+   * Read the cited page and look for the claim's value. Once per claim: agents that extracted the
+   * same claim share one check (and it is counted once).
+   */
+  verify(claim: Claim): Promise<Claim> {
+    if (claim.status !== "pending") return Promise.resolve(claim);
+    if (!this.verifying.has(claim.id)) this.verifying.set(claim.id, this.check(claim));
+    return this.verifying.get(claim.id)!;
+  }
+
+  private async check(claim: Claim): Promise<Claim> {
     // Business details: the Places listing settles them; no page fetch or web re-check needed.
     const ref = this.referenceCheck(claim);
     if (ref) {
@@ -427,26 +646,13 @@ export class ClaimLedger {
     // a page that was only partly read says so on every claim checked against it
     if (page.note) claim.pageNote = page.note;
     const pdf = page.pdf;
-    const where = (pageNumber?: number) => (pdf && pageNumber ? ` (PDF page ${pageNumber} of ${pdf.pageCount})` : "");
-    // 1. the value's own words; 2. (A) the sentence the extractor quoted, in close to the same words
-    let match: { text: string; page?: number; by: "value" | "sentence"; detail?: string } | null = null;
-    if (pdf) {
-      const hit = findConfirmingLines(pdf.lines, claim);
-      if (hit) match = { text: hit.text, page: hit.page, by: "value" };
-    } else {
-      const hit = findConfirmingSentence(page.text, claim);
-      if (hit) match = { text: hit, by: "value" };
-    }
-    if (!match) {
-      const quoted = findQuotedSentence(pageWindows(page), claim);
-      if (quoted) match = { text: quoted.text, page: quoted.page, by: "sentence", detail: `matches the quoted source sentence: ${quoted.found} of ${quoted.total} words` };
-    }
+    const match = matchOnPage(page, claim);
     // (B) a view counts as shown on the page only if the page also names whoever holds it
     const speakerMissing = claim.kind === "view" && claim.speaker && !speakerNamedOn(page, claim.speaker);
     if (match && !speakerMissing) {
       claim.status = "confirmed";
       claim.confirmedBy = match.by;
-      claim.evidence = `${match.text}${where(match.page)}${match.detail ? ` (${match.detail})` : ""}`;
+      claim.evidence = matchEvidence(page, match);
       this.stats.confirmed += 1;
       if (pdf) {
         claim.confirmedFromPdf = true;
@@ -514,20 +720,17 @@ export class ClaimLedger {
     return { promise, reused: false };
   }
 
-  private entitySearches = new Map<string, Array<{ attributes: Set<string>; query: string; promise: Promise<unknown> }>>();
+  private groupSearches = new Map<string, Array<{ attributes: Set<string>; query: string; promise: Promise<unknown> }>>();
+  private subjectRoots = new Map<string, SubjectRoot>();
 
-  /**
-   * Neutral search per entity: one query naming the entity and every attribute not yet searched
-   * for it this run. Attributes already covered by an earlier search reuse that search's result.
-   */
-  shareEntitySearch<T>(claims: Claim[], fn: (query: string) => Promise<T>): Array<{ query: string; promise: Promise<T>; reused: boolean }> {
-    if (claims.length === 0) return [];
-    const entityKey = norm(claims[0].entity);
-    const existing = this.entitySearches.get(entityKey) || [];
-    const attrs = Array.from(new Set(claims.map((c) => norm(c.attribute))));
+  /** One search per group key naming every label not yet searched for it this run; covered labels reuse. */
+  private shareGroupSearch<T>(key: string, subject: string, labels: string[], fn: (query: string) => Promise<T>): Array<{ query: string; promise: Promise<T>; reused: boolean }> {
+    const existing = this.groupSearches.get(key) || [];
     const out: Array<{ query: string; promise: Promise<T>; reused: boolean }> = [];
     const missing: string[] = [];
-    for (const attr of attrs) {
+    for (const label of labels) {
+      const attr = norm(label);
+      if (missing.some((m) => norm(m) === attr)) continue;
       const hit = existing.find((e) => e.attributes.has(attr));
       if (hit) {
         if (!out.some((o) => o.query === hit.query)) {
@@ -535,19 +738,91 @@ export class ClaimLedger {
           out.push({ query: hit.query, promise: hit.promise as Promise<T>, reused: true });
         }
       } else {
-        missing.push(attr);
+        missing.push(label);
       }
     }
     if (missing.length > 0) {
-      const labels = missing.map((attr) => claims.find((c) => norm(c.attribute) === attr)!.attribute);
-      const query = `${claims[0].entity} ${labels.join(", ")}`.replace(/\s+/g, " ").trim();
+      const query = `${subject} ${missing.join(", ")}`.replace(/\s+/g, " ").trim();
       const promise = fn(query);
       this.stats.neutralSearches += 1;
-      existing.push({ attributes: new Set(missing), query, promise });
-      this.entitySearches.set(entityKey, existing);
+      existing.push({ attributes: new Set(missing.map(norm)), query, promise });
+      this.groupSearches.set(key, existing);
       out.push({ query, promise, reused: false });
     }
     return out;
+  }
+
+  /**
+   * Neutral search per entity: one query naming the entity and every attribute not yet searched
+   * for it this run. Attributes already covered by an earlier search reuse that search's result.
+   */
+  shareEntitySearch<T>(claims: Claim[], fn: (query: string) => Promise<T>): Array<{ query: string; promise: Promise<T>; reused: boolean }> {
+    if (claims.length === 0) return [];
+    return this.shareGroupSearch(`entity:${norm(claims[0].entity)}`, claims[0].entity, claims.map((c) => c.attribute), fn);
+  }
+
+  /**
+   * (F) Group claims for neutral search by subject words, using this run's earlier subjects as
+   * possible roots too. Counts the entities merged into another subject's search.
+   */
+  groupForNeutralSearch(claims: Claim[]): SubjectGroup[] {
+    const groups = groupBySubject(claims, Array.from(this.subjectRoots.values()));
+    for (const group of groups) {
+      this.stats.neutralSubjectsMerged += group.entities.filter((e) => e !== group.subject).length;
+    }
+    return groups;
+  }
+
+  /** (F) One search per subject group, naming each claim's extra subject words and attribute. */
+  shareSubjectSearch<T>(group: SubjectGroup, fn: (query: string) => Promise<T>): Array<{ query: string; promise: Promise<T>; reused: boolean }> {
+    if (group.claims.length === 0) return [];
+    if (!this.subjectRoots.has(group.key) && !group.key.startsWith("=")) {
+      this.subjectRoots.set(group.key, { key: group.key, tokens: group.key.split(" "), subject: group.subject });
+    }
+    return this.shareGroupSearch(`subject:${group.key}`, group.subject, group.claims.map((c) => subjectLabel(group, c)), fn);
+  }
+
+  /**
+   * (E) Before any neutral search: look for unconfirmed facts on the other pages this run has
+   * already fetched (any agent's cited pages, waiting for fetches already under way). No new fetch
+   * or search. A claim found there is confirmed, with that page as its evidence.
+   */
+  async confirmFromRunPages(claims: Claim[]): Promise<{ confirmed: Claim[]; pagesChecked: number }> {
+    const entries = Array.from(this.pages.entries());
+    const settled = await Promise.allSettled(entries.map(([, promise]) => promise));
+    const readable: Array<[string, PageResult]> = [];
+    settled.forEach((result, i) => {
+      if (result.status === "fulfilled" && result.value.ok) readable.push([entries[i][0], result.value]);
+    });
+    const confirmed: Claim[] = [];
+    for (const claim of claims) {
+      if (claim.status === "confirmed" || claim.kind === "view") continue;
+      // let the page repaint between claims (each one is matched against every page of the run)
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      // another agent holding the same claim may have confirmed it meanwhile
+      if ((claim.status as ClaimStatus) === "confirmed") continue;
+      const needs = claimNeeds(claim);
+      for (const [url, page] of readable) {
+        if (url === claim.sourceUrl || !pageMightConfirm(page, needs)) continue;
+        const match = matchOnWindows(page, claim);
+        if (!match) continue;
+        claim.status = "confirmed";
+        claim.confirmedBy = match.by;
+        claim.confirmedOn = url;
+        claim.evidence = matchEvidence(page, match);
+        claim.checkNote = `${claim.checkNote || "not confirmed on the cited page"}; confirmed instead on ${url}, a page already fetched this run (no new search)`;
+        this.stats.unconfirmed -= 1;
+        this.stats.confirmedOnRunPage += 1;
+        if (page.pdf) {
+          claim.confirmedFromPdf = true;
+          this.stats.confirmedFromPdf += 1;
+        }
+        if (match.by === "sentence") this.stats.confirmedBySentence += 1;
+        confirmed.push(claim);
+        break;
+      }
+    }
+    return { confirmed, pagesChecked: readable.length };
   }
 
   all(): Claim[] {
@@ -576,14 +851,18 @@ export class ClaimLedger {
     const views = all.filter((c) => c.kind === "view");
     const disputed = this.disputed();
     const disputedIds = new Set(disputed.flat().map((c) => c.id));
-    const confirmed = facts.filter((c) => c.status === "confirmed" && !disputedIds.has(c.id));
+    const confirmed = facts.filter((c) => c.status === "confirmed" && !c.confirmedOn && !disputedIds.has(c.id));
+    const confirmedElsewhere = facts.filter((c) => c.status === "confirmed" && c.confirmedOn && !disputedIds.has(c.id));
     const unconfirmed = facts.filter((c) => c.status !== "confirmed" && !disputedIds.has(c.id));
+    const elsewhereLine = (c: Claim) => `- ${c.entity} | ${c.attribute} | ${c.value} | cited ${c.sourceUrl || "none"} (did not state it) | confirmed on ${c.confirmedOn}: "${c.evidence}"`;
     const viewLine = (c: Claim) => `- ${c.speaker || "the source (no speaker named)"} on ${c.entity}: ${c.value} | source ${c.sourceUrl || "none"}${c.pageDate ? ` (dated ${c.pageDate})` : ""} | ${c.status === "confirmed" ? `shown on the cited page: "${c.evidence}"` : `not shown on the cited page (${c.checkNote || "not checked"})`}${c.pageNote ? ` | ${c.pageNote}` : ""}`;
     const parts = [
-      `CLAIM LEDGER (${all.length} claims: ${facts.length} facts, ${views.length} attributed views; facts: ${confirmed.length} confirmed on the cited page (${confirmed.filter((c) => c.confirmedFromPdf).length} from PDF text, ${confirmed.filter((c) => c.confirmedBy === "sentence").length} by the quoted source sentence), ${unconfirmed.length} not confirmed, ${disputed.length} disputed groups)`,
+      `CLAIM LEDGER (${all.length} claims: ${facts.length} facts, ${views.length} attributed views; facts: ${confirmed.length} confirmed on the cited page (${confirmed.filter((c) => c.confirmedFromPdf).length} from PDF text, ${confirmed.filter((c) => c.confirmedBy === "sentence").length} by the quoted source sentence), ${confirmedElsewhere.length} confirmed on another page fetched this run, ${unconfirmed.length} not confirmed, ${disputed.length} disputed groups)`,
       ...this.pdfReports().filter((p) => p.status !== "read").map((p) => `PDF NOT FULLY READ: ${p.url}: ${p.note}`),
       "CONFIRMED (the cited page states the value, or carries the quoted source sentence):",
       ...(confirmed.length ? confirmed.map(line) : ["- none"]),
+      "CONFIRMED ON ANOTHER PAGE FETCHED THIS RUN (the cited page did not state it; cite the confirming page):",
+      ...(confirmedElsewhere.length ? confirmedElsewhere.map(elsewhereLine) : ["- none"]),
       "DISPUTED (sources state different values; show both sources under \"Disputed or Not Confirmed\"):",
       ...(disputed.length ? disputed.map((group) => `* ${group[0].entity} | ${group[0].attribute}\n${group.map((c) => `  ${line(c)} [${c.status}]`).join("\n")}`) : ["- none"]),
       "NOT CONFIRMED (the cited page did not state the value, or could not be read; report under \"Disputed or Not Confirmed\" unless another confirmed source states it):",

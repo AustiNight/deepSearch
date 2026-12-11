@@ -83,6 +83,8 @@ export const apiFetch = async (path: string, init?: RequestInit) => {
     return await fetch(url, init);
   } catch (error) {
     if ((error as any)?.name === "AbortError") throw error;
+    // New Search aborts with a reason string, which fetch rethrows as-is: still a cancellation, not a failure
+    if (init?.signal?.aborted) throw new DOMException(`Cancelled: ${String(init.signal.reason ?? "aborted")}`, "AbortError");
     const accessAuthMessage = await diagnoseAccessAuthFailure(url);
     const message = accessAuthMessage || (error instanceof Error ? error.message : String(error ?? "Unknown fetch error"));
     const hint = accessAuthMessage ? "" : buildApiFetchHint(url);

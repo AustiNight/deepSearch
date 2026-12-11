@@ -699,29 +699,39 @@ export const performDeepResearch = async (
   // Neutral searches are for facts that answer the question; side details the cited page did not
   // confirm stay in the ledger as "not confirmed" (and are reported that way), without a search.
   // Views (opinions, criticisms) are reported as attributed to whoever holds them, never searched.
-  const { toSearch, background: unsettledBackground, views: unsettledViews } = ledger.planNeutralChecks(claims);
+  const { toSearch: planned, background: unsettledBackground, views: unsettledViews } = ledger.planNeutralChecks(claims);
+  // (E) before any search: the other pages this run already fetched may state these facts (no new cost)
+  const runPages = await ledger.confirmFromRunPages([...planned, ...unsettledBackground]);
+  const toSearch = planned.filter((c) => c.status !== 'confirmed');
   const unreadable = claims.filter((c) => /could not be read|no cited URL/.test(c.checkNote || '')).length;
   const notStated = claims.filter((c) => /does not state/.test(c.checkNote || '')).length;
   const byListing = claims.filter((c) => ledger.settledByReference(c)).length;
   const fromPdf = claims.filter((c) => c.confirmedFromPdf).length;
   const bySentence = claims.filter((c) => c.confirmedBy === 'sentence').length;
   const viewCount = claims.filter((c) => c.kind === 'view').length;
+  const onRunPages = runPages.confirmed.length;
   Array.from(new Set(claims.map((c) => c.pageNote).filter((n): n is string => Boolean(n)))).forEach((note) => logCallback(`CLAIM CHECK WARNING: ${note}`));
-  logCallback(`Claim check: ${confirmedCount} of ${claims.length} claims confirmed (${byListing} settled by a Google Maps listing, ${fromPdf} from PDF text, ${bySentence} by the quoted source sentence); ${viewCount} attributed views (${unsettledViews.length} not shown on the cited page; no searches for views); ${notStated} not stated on the cited page; ${unreadable} cited page unreadable or missing; ${toSearch.length} facts answer the question and go to neutral searches grouped by entity; ${unsettledBackground.length} background details left as not confirmed.`);
-  // One neutral search per entity, naming every attribute still unconfirmed for it (never the values).
-  // Attributes another agent already searched for the same entity reuse that search.
+  logCallback(`Claim check: ${confirmedCount + onRunPages} of ${claims.length} claims confirmed (${onRunPages} on another page already fetched this run, ${byListing} settled by a Google Maps listing, ${fromPdf} from PDF text, ${bySentence} by the quoted source sentence); ${viewCount} attributed views (${unsettledViews.length} not shown on the cited page; no searches for views); ${notStated} not stated on the cited page; ${unreadable} cited page unreadable or missing; ${toSearch.length} facts answer the question and go to neutral searches grouped by subject words; ${unsettledBackground.filter((c) => c.status !== 'confirmed').length} background details left as not confirmed.`);
+  if (onRunPages > 0) {
+    logCallback(`RUN PAGES: ${onRunPages} of ${planned.length + unsettledBackground.length} unconfirmed facts confirmed on other pages already fetched this run (${runPages.pagesChecked} pages checked; no new search): ${runPages.confirmed.map((c) => `${c.entity} ${c.attribute} on ${c.confirmedOn}`).join('; ')}`);
+  } else {
+    logCallback(`RUN PAGES: none of ${planned.length + unsettledBackground.length} unconfirmed facts found on the ${runPages.pagesChecked} other pages already fetched this run.`);
+  }
+  // (F) One neutral search per subject: entities that contain a shorter subject's words share its
+  // search ("COP31 location" and "COP31 summit" go with "COP31"), naming every attribute still
+  // unconfirmed (never the values). Attributes another agent already searched reuse that search.
   const neutral: Array<{ claim: Claim; query: string; reused: boolean; result: SearchResult }> = [];
-  const byEntity = new Map<string, Claim[]>();
-  toSearch.forEach((c) => {
-    const key = c.entity.toLowerCase().trim();
-    byEntity.set(key, [...(byEntity.get(key) || []), c]);
-  });
-  await Promise.all(Array.from(byEntity.values()).map(async (group) => {
-    const shared = ledger.shareEntitySearch(group, (q) => singleSearch(q, `Find these facts about ${group[0].entity}, each with its source and date.${questionLine}`, l2Model, logCallback, { signal: options?.signal }));
+  const groups = ledger.groupForNeutralSearch(toSearch);
+  const merges = groups.filter((g) => g.entities.length > 1 || g.entities[0] !== g.subject);
+  if (toSearch.length > 0) {
+    logCallback(`NEUTRAL CHECK GROUPS: ${toSearch.length} facts, ${new Set(toSearch.map((c) => c.entity.toLowerCase().trim())).size} distinct subjects, grouped by subject words into ${groups.length} searches.${merges.length ? ` Merged: ${merges.map((g) => `"${g.subject}" <- ${g.entities.filter((e) => e !== g.subject).map((e) => `"${e}"`).join(', ')}`).join('; ')}` : ''}`);
+  }
+  await Promise.all(groups.map(async (group) => {
+    const shared = ledger.shareSubjectSearch(group, (q) => singleSearch(q, `Find these facts about ${group.subject}, each with its source and date.${questionLine}`, l2Model, logCallback, { signal: options?.signal }));
     for (const entry of shared) {
       if (entry.reused) logCallback(`REUSED: neutral check "${entry.query}" already run by another agent this run.`);
       const result = await entry.promise as SearchResult;
-      neutral.push({ claim: group[0], query: entry.query, reused: entry.reused, result });
+      neutral.push({ claim: group.claims[0], query: entry.query, reused: entry.reused, result });
     }
   }));
   neutral.forEach((n) => { if (n.result.error && !n.reused) errors.push(n.result.error); });
@@ -731,7 +741,7 @@ export const performDeepResearch = async (
   const allSources = [...level1.sources, ...neutral.flatMap(n => n.result.sources)];
   const uniqueSources = Array.from(new Map(allSources.map((item: any) => [item.uri, item])).values());
 
-  const claimLines = claims.map((c) => `- [${c.status.toUpperCase()}]${c.kind === 'view' ? ` [VIEW of ${c.speaker || 'the source'}]` : ''} ${c.entity} | ${c.attribute} | ${c.value} | ${c.sourceUrl || 'no URL'}${c.evidence ? ` | page says: "${c.evidence}"` : ''}${c.checkNote ? ` | ${c.checkNote}` : ''}${c.pageNote ? ` | ${c.pageNote}` : ''}`);
+  const claimLines = claims.map((c) => `- [${c.status.toUpperCase()}${c.confirmedOn ? ` ON ${c.confirmedOn}` : ''}]${c.kind === 'view' ? ` [VIEW of ${c.speaker || 'the source'}]` : ''} ${c.entity} | ${c.attribute} | ${c.value} | ${c.sourceUrl || 'no URL'}${c.evidence ? ` | page says: "${c.evidence}"` : ''}${c.checkNote ? ` | ${c.checkNote}` : ''}${c.pageNote ? ` | ${c.pageNote}` : ''}`);
   const combinedText = `
     LEVEL 1 FINDINGS (Broad):
     ${level1.text}
