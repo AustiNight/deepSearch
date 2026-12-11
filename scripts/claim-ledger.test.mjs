@@ -137,7 +137,8 @@ assert.ok(findConfirmingSentence("Development cost: US$8.8bn in total.", { entit
   const old = { title: "t", summary: "", sections: [], completedAt: Date.now() - 31 * 864e5, attachments: [{ name: "Google Places: x", datasetId: "google-places", sourceUrl: "", query: "x", fetched: 1, rows: [{ placeId: "abc", name: "Shop", phone: "1" }] }] };
   const { report, changed } = expirePlacesContent(old);
   assert.equal(changed, true);
-  assert.deepEqual(report.attachments[0].rows, [{ placeId: "abc" }]);
+  assert.deepEqual(Object.keys(report.attachments[0].rows[0]).sort(), ["detailsExpired", "detailsExpiredAt", "name", "placeId"]);
+  assert.equal(report.attachments[0].rows[0].name, "Shop");
   assert.equal(expirePlacesContent({ ...old, completedAt: Date.now() }).changed, false);
 }
 

@@ -10,7 +10,9 @@ import { DataKeyStatus } from './components/DataKeyStatus';
 import { AgentStatus, LLMProvider, ModelOverrides, ModelRole, OpenDataAuthConfig, OperatorTuning, RunConfig, SourceLearningStats, UniversalSettingsPayload } from './types';
 import { getOpenAIModelDefaults, loadModelOverrides, saveModelOverrides } from './services/modelOverrides';
 import { resolveProxyBaseUrl } from './services/proxyBaseUrl';
-import { deleteSavedReport, listSavedReports, loadSavedReport, saveReportToHistory, type SavedReportSummary } from './services/reportHistory';
+import { deleteSavedReport, listSavedReports, loadSavedReport, saveReportToHistory, updateSavedReport, type SavedReportSummary } from './services/reportHistory';
+import { applyPlaceRefresh } from './services/placesRetention';
+import { fetchPlaceDetails } from './services/openDataSources';
 import { formatUsd } from './services/usageLedger';
 import {
   fetchUniversalSettings,
@@ -852,6 +854,7 @@ const App: React.FC = () => {
     startResearch,
     resetRun,
     showSavedReport,
+    replaceReport,
     runError,
     skills,
     operatorSnapshot,
@@ -1033,6 +1036,15 @@ const App: React.FC = () => {
     } catch (error) {
       setHistoryError(error instanceof Error ? error.message : String(error));
     }
+  };
+  // One Place Details call re-fetches a business whose Google details expired (30-day rule);
+  // the refreshed report is written back to history. Errors are shown next to the button.
+  const refreshPlace = async (placeId: string) => {
+    if (!report) return;
+    const fresh = await fetchPlaceDetails(placeId);
+    const next = applyPlaceRefresh(report, placeId, fresh);
+    replaceReport(next);
+    if (next.savedId) await updateSavedReport(next.savedId, next);
   };
   const removeSavedReport = async (id: string) => {
     try {
@@ -2083,7 +2095,7 @@ const App: React.FC = () => {
                     <RotateCcw className="w-4 h-4" /> New Search
                  </button>
               </div>
-              <ReportView report={report} />
+              <ReportView report={report} onRefreshPlace={refreshPlace} />
            </div>
         )}
 

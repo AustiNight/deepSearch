@@ -313,6 +313,14 @@ const PLACES_TEXT_SEARCH_FIELD_MASK = [
   "nextPageToken"
 ].join(",");
 
+// Place Details (refresh of one business in a saved report): the same fields, Enterprise SKU.
+const PLACES_DETAILS_FIELD_MASK = PLACES_TEXT_SEARCH_FIELD_MASK
+  .split(",")
+  .filter((f) => f.startsWith("places."))
+  .map((f) => f.slice("places.".length))
+  .join(",");
+const PLACE_ID_PATTERN = /^[A-Za-z0-9_-]{10,300}$/;
+
 const sanitizeProxyHeaders = (raw: unknown, userAgent?: string) => {
   // Requests without headers still get Accept and the identifying User-Agent (Wikimedia, SEC and
   // Nominatim refuse anonymous clients).
@@ -690,6 +698,41 @@ export default {
             "X-Goog-FieldMask": PLACES_TEXT_SEARCH_FIELD_MASK
           },
           body: JSON.stringify(body)
+        }, "places");
+      } catch (_) {
+        return json({ error: "Google Places request failed." }, 502, corsHeaders);
+      }
+      const text = await upstream.text();
+      return new Response(text, {
+        status: upstream.status,
+        headers: { ...Object.fromEntries(new Headers(corsHeaders)), "Content-Type": "application/json" }
+      });
+    }
+
+    if (url.pathname === "/api/places/details") {
+      if (request.method !== "POST") {
+        return json({ error: "Method not allowed" }, 405, corsHeaders);
+      }
+      if (!env.GOOGLE_PLACES_API_KEY) {
+        return json({ error: "Google Places: no API key configured (GOOGLE_PLACES_API_KEY on the Worker).", code: "places_no_key" }, 503, corsHeaders);
+      }
+      const { data, error } = await readJsonBody(request, MAX_OPEN_DATA_PROXY_BODY_BYTES);
+      if (error) {
+        return json({ error }, 400, corsHeaders);
+      }
+      const placeId = typeof data?.placeId === "string" ? data.placeId.trim() : "";
+      if (!PLACE_ID_PATTERN.test(placeId)) {
+        return json({ error: "placeId required (a Google place ID)." }, 400, corsHeaders);
+      }
+      let upstream: Response;
+      try {
+        upstream = await outboundFetch(`https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}`, {
+          method: "GET",
+          headers: {
+            "X-Goog-Api-Key": env.GOOGLE_PLACES_API_KEY,
+            // Place Details Enterprise SKU; no location field (no non-Google map).
+            "X-Goog-FieldMask": PLACES_DETAILS_FIELD_MASK
+          }
         }, "places");
       } catch (_) {
         return json({ error: "Google Places request failed." }, 502, corsHeaders);

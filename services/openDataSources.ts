@@ -9,6 +9,7 @@ import { fetchJsonWithRetry } from "./openDataHttp";
 import { socrataFetchAll, formatFetchCount } from "./openDataPaging";
 import type { OpenDataAttachment } from "./dallasEvidencePack";
 import { recordPlacesCall } from "./usageLedger";
+import { placeRowFromApi, type PlaceRow } from "./placesRetention";
 
 export type SourceRunContext = {
   questionType: string;
@@ -565,20 +566,9 @@ const googlePlaces: SourceAdapter = {
       pageToken = body?.nextPageToken || "";
     } while (pageToken);
     ctx.log(`Google Places: ${calls} Text Search request(s) (Enterprise SKU, $0.035 each at list price) returned ${places.length} places for "${textQuery}".`);
-    const rows = places.map((p) => ({
-      placeId: p.id,
-      name: p.displayName?.text,
-      type: p.primaryTypeDisplayName?.text,
-      address: p.formattedAddress,
-      phone: p.nationalPhoneNumber,
-      hours: (p.regularOpeningHours?.weekdayDescriptions || []).join("; "),
-      rating: p.rating,
-      ratingCount: p.userRatingCount,
-      website: p.websiteUri,
-      status: p.businessStatus,
-      googleMapsUri: p.googleMapsUri
-    }));
     const fetchedAt = new Date().toISOString();
+    // each row carries its own fetch time: the 30-day rule (placesRetention.ts) works per business
+    const rows = places.map((p) => placeRowFromApi(p, fetchedAt));
     return result("google_places", googlePlaces.label, {
       findingsText: [
         `GOOGLE PLACES (${GOOGLE_ATTRIBUTION}; fetched ${fetchedAt}) for "${textQuery}": ${rows.length} places in ${calls} request(s). Cite each place by its Google Maps link and write "(Google Maps)" next to Google data.`,
@@ -588,6 +578,26 @@ const googlePlaces: SourceAdapter = {
       attachments: [{ name: `Google Places: ${textQuery}`, datasetId: "google-places", sourceUrl: "https://developers.google.com/maps/documentation/places/web-service/text-search", query: textQuery, fetched: rows.length, expected: rows.length, datasetUpdatedAt: fetchedAt, attribution: GOOGLE_ATTRIBUTION, rows }]
     });
   }
+};
+
+/**
+ * Refresh one business of a saved report: one Place Details call (Enterprise SKU, $0.020 at list
+ * price, after Google's monthly free calls), counted in the usage ledger.
+ */
+export const fetchPlaceDetails = async (placeId: string): Promise<PlaceRow> => {
+  const res = await apiFetch("/api/places/details", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ placeId })
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (body?.code === "places_no_key") throw new Error("Google Places: no API key configured (GOOGLE_PLACES_API_KEY on the Worker)");
+    throw new Error(`Google Places refresh failed: HTTP ${res.status} ${JSON.stringify(body?.error?.message || body?.error || "").slice(0, 200)}`);
+  }
+  recordPlacesCall("details");
+  if (!body?.id) throw new Error("Google Places refresh returned no place.");
+  return placeRowFromApi(body, new Date().toISOString());
 };
 
 export const OPEN_DATA_SOURCES: SourceAdapter[] = [

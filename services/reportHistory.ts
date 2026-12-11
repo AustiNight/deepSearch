@@ -2,6 +2,7 @@
 // until the user deletes it. If the browser refuses to store more (quota), the error is thrown
 // to the caller, which shows it to the user; nothing is dropped silently.
 import type { FinalReport } from '../types';
+import { expirePlacesContent } from './placesRetention';
 
 const DB_NAME = 'deepsearch-history';
 const DB_VERSION = 1;
@@ -94,26 +95,9 @@ export const saveReportToHistory = async (report: FinalReport): Promise<SavedRep
   return toSummary(record);
 };
 
-// Google Places terms: only place IDs may be kept longer than 30 days. Saved reports older than
-// that keep the Places attachment's place IDs and drop the other Places fields.
-export const PLACES_CONTENT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
-
-export const expirePlacesContent = (report: FinalReport, now = Date.now()): { report: FinalReport; changed: boolean } => {
-  const completedAt = report.completedAt || 0;
-  if (!Array.isArray(report.attachments) || now - completedAt <= PLACES_CONTENT_MAX_AGE_MS) return { report, changed: false };
-  let changed = false;
-  const attachments = report.attachments.map((attachment) => {
-    if (attachment.datasetId !== 'google-places') return attachment;
-    if (attachment.rows.every((row) => Object.keys(row).every((k) => k === 'placeId'))) return attachment;
-    changed = true;
-    return {
-      ...attachment,
-      name: `${attachment.name} (place IDs only: Google Places details are not kept past 30 days)`,
-      rows: attachment.rows.map((row) => ({ placeId: row.placeId }))
-    };
-  });
-  return { report: { ...report, attachments }, changed };
-};
+// Google Places 30-day rule: see placesRetention.ts. Applied whenever saved reports are listed
+// or opened, and the trimmed report is written back, so expired details leave this browser's storage.
+export { expirePlacesContent, PLACES_CONTENT_MAX_AGE_MS } from './placesRetention';
 
 const expireStoredPlaces = async (records: SavedReportRecord[]) => {
   for (const record of records) {
@@ -135,6 +119,18 @@ export const loadSavedReport = async (id: string): Promise<FinalReport | null> =
   const record = await tx<SavedReportRecord>('readonly', (store) => store.get(id) as IDBRequest<SavedReportRecord>);
   if (record) await expireStoredPlaces([record]);
   return record ? { ...record.report, savedId: record.id } : null;
+};
+
+/** Write a changed saved report back (for example after a Places refresh). */
+export const updateSavedReport = async (id: string, report: FinalReport): Promise<void> => {
+  const record = await tx<SavedReportRecord>('readonly', (store) => store.get(id) as IDBRequest<SavedReportRecord>);
+  if (!record) throw new Error('That saved report could not be found. It may have been deleted in another tab.');
+  record.report = JSON.parse(JSON.stringify({ ...report, savedId: undefined }));
+  try {
+    await tx('readwrite', (store) => store.put(record));
+  } catch (error) {
+    throw new Error(describeStorageError(error));
+  }
 };
 
 export const deleteSavedReport = async (id: string): Promise<void> => {

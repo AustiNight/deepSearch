@@ -5,9 +5,69 @@ import { Download, FileText, ShieldCheck, AlertTriangle, ExternalLink } from 'lu
 import { ReportVisualizations } from './ReportVisualizations';
 import { ColumnAlignment, ReportDataTable } from './ReportDataTable';
 import { RunCostPanel } from './RunCostPanel';
+import { PLACES_EXPIRED_TEXT, placeIdMapsUrl, placesInReport } from '../services/placesRetention';
+
+// Google Places businesses behind the report. Details older than 30 days are removed (Google's
+// terms); such a business shows "Details expired — refresh" and a button that re-fetches it.
+const PlacesBusinesses: React.FC<{ report: FinalReport; onRefreshPlace?: (placeId: string) => Promise<void> }> = ({ report, onRefreshPlace }) => {
+  const places = placesInReport(report);
+  const [busy, setBusy] = React.useState<Record<string, boolean>>({});
+  const [errors, setErrors] = React.useState<Record<string, string>>({});
+  if (places.length === 0) return null;
+  const expiredCount = places.filter((p) => p.detailsExpired).length;
+  const refresh = async (placeId: string) => {
+    if (!onRefreshPlace) return;
+    setBusy((b) => ({ ...b, [placeId]: true }));
+    setErrors((e) => ({ ...e, [placeId]: '' }));
+    try {
+      await onRefreshPlace(placeId);
+    } catch (error) {
+      setErrors((e) => ({ ...e, [placeId]: error instanceof Error ? error.message : String(error) }));
+    } finally {
+      setBusy((b) => ({ ...b, [placeId]: false }));
+    }
+  };
+  return (
+    <div className="mb-6 rounded-lg border border-cyber-blue/40 bg-cyber-blue/5 p-4 text-sm" data-testid="places-businesses">
+      <p className="font-semibold text-cyber-blue mb-1">Google Places businesses ({places.length})</p>
+      <p className="text-gray-400 mb-2">
+        Data from Google Maps. Google's terms allow phone, hours, rating, website and address to be kept for 30 days; after that only the name and place ID stay.
+        {expiredCount > 0 ? ` ${expiredCount} of ${places.length} have expired details. Refresh makes one Place Details call per business ($0.020 at list price).` : ''}
+      </p>
+      <ul className="space-y-2">
+        {places.map((p) => (
+          <li key={p.placeId} className="flex flex-wrap items-center gap-2" data-testid="places-business" data-place-id={p.placeId}>
+            <a href={p.googleMapsUri || placeIdMapsUrl(p.placeId)} target="_blank" rel="noopener noreferrer" className="text-gray-100 hover:underline">{p.name || p.placeId}</a>
+            {p.detailsExpired ? (
+              <>
+                <span className="text-yellow-300" data-testid="places-expired">{PLACES_EXPIRED_TEXT}</span>
+                <button
+                  onClick={() => refresh(p.placeId)}
+                  disabled={!onRefreshPlace || busy[p.placeId]}
+                  data-testid="places-refresh"
+                  className="print:hidden px-2 py-1 bg-gray-800 hover:bg-gray-700 disabled:opacity-50 rounded text-xs"
+                >
+                  {busy[p.placeId] ? 'Refreshing…' : 'Refresh'}
+                </button>
+              </>
+            ) : (
+              <span className="text-gray-400" data-testid="places-details">
+                {[p.address, p.phone, p.rating !== undefined && p.rating !== null ? `${p.rating} (${p.ratingCount ?? 0} reviews)` : '', p.website, p.hours ? `hours: ${p.hours}` : '', p.fetchedAt ? `fetched ${p.fetchedAt.slice(0, 10)}` : '']
+                  .filter(Boolean).join(' · ')}
+              </span>
+            )}
+            {errors[p.placeId] && <span className="text-red-400" data-testid="places-refresh-error">{errors[p.placeId]}</span>}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+};
 
 interface Props {
   report: FinalReport;
+  /** Re-fetch one business's Google Places details (one Place Details call). */
+  onRefreshPlace?: (placeId: string) => Promise<void>;
 }
 
 type MarkdownBlock =
@@ -347,7 +407,7 @@ const downloadAttachmentCsv = (attachment: NonNullable<FinalReport['attachments'
   URL.revokeObjectURL(url);
 };
 
-export const ReportView: React.FC<Props> = ({ report }) => {
+export const ReportView: React.FC<Props> = ({ report, onRefreshPlace }) => {
   const primaryRecordCoverage = report.provenance?.primaryRecordCoverage;
   const compliance = report.provenance?.compliance;
   const sloGate = report.provenance?.sloGate;
@@ -547,6 +607,8 @@ export const ReportView: React.FC<Props> = ({ report }) => {
           </ul>
         </div>
       )}
+
+      <PlacesBusinesses report={report} onRefreshPlace={onRefreshPlace} />
 
       {!isCoverageComplete && missingEntries.length > 0 && (
         <div className="mb-6 rounded-lg border border-yellow-500/50 bg-yellow-500/10 p-4 text-sm text-yellow-100">

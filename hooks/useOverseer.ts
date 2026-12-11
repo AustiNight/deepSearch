@@ -1997,6 +1997,11 @@ export const useOverseer = () => {
     setReport(saved);
   }, [resetRun]);
 
+  // Swap the shown report without resetting the run (a Places refresh on a saved report).
+  const replaceReport = useCallback((next: FinalReport) => {
+    setReport(next);
+  }, []);
+
   const startResearch = useCallback(async (
     topic: string,
     provider: LLMProvider,
@@ -4805,6 +4810,7 @@ export const useOverseer = () => {
     startResearch,
     resetRun,
     showSavedReport,
+    replaceReport,
     runError,
     skills,
     operatorSnapshot,
